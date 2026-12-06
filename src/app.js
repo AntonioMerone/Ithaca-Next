@@ -3,7 +3,7 @@ import { createRouter, tripPath } from './router.js';
 import { tripData } from './projections.js';
 import { el, icon, nav, action, iconNav, title, empty } from './ui.js';
 import { home, tripEditor, summary, tripMenu, sections, infoUrl } from './views/trips.js';
-import { notesHome, categoryView, quickNotes, checklist } from './views/notes.js';
+import { categoriesHome, categoryView, quickNotes, notesSummary, checklist } from './views/notes.js';
 import { itemEditor, itemDetail } from './views/items.js';
 import { itineraryHome, overview, planning } from './views/itinerary.js';
 import { expenses } from './views/expenses.js';
@@ -82,7 +82,7 @@ function redraw(key) {
   const start = focus?.selectionStart;
   const end = focus?.selectionEnd;
   const top = window.scrollY;
-  const noteDraft = dirty && router.current.parts[3] === 'quick' ? main.querySelector('[data-focus=quick-note]')?.value : undefined;
+  const noteDraft = dirty ? main.querySelector('[data-focus=quick-note]')?.value : undefined;
   render(false);
   const noteInput = noteDraft == null ? null : main.querySelector('[data-focus=quick-note]');
   if (noteInput) noteInput.value = noteDraft;
@@ -148,18 +148,18 @@ function routeView(ctx, parts) {
   if (!ctx.trip) return missing('/');
   const [, id, section, detail, last] = parts;
   const fallback = tripPath(id);
-  if (!section) return summary(ctx);
+  if (!section) return summary(ctx, notesSummary(ctx));
   if (section === 'edit' && parts.length === 3) return tripEditor(ctx, ctx.trip);
   if (section === 'notes') {
-    if (!detail) return notesHome(ctx);
-    if (detail === 'quick' && !last) return quickNotes(ctx);
+    if (!detail || detail === 'quick' && !last) return quickNotes(ctx);
+    if (detail === 'categories' && !last) return categoriesHome(ctx);
     if (detail === 'todo' && !last) return checklist(ctx);
     const category = detail === 'category' && ctx.data.category(last);
     if (category && parts.length === 5) return categoryView(ctx, category);
   }
   if (section === 'info') {
     if (detail === 'new' && !last) {
-      if (ctx.route.query.has('note') && !ctx.data.notes.some(row => row.id === ctx.route.query.get('note'))) return missing(tripPath(id, 'notes/quick'));
+      if (ctx.route.query.has('note') && !ctx.data.notes.some(row => row.id === ctx.route.query.get('note'))) return missing(tripPath(id, 'notes'));
       return itemEditor(ctx);
     }
     const item = ctx.data.item(detail);
@@ -196,7 +196,8 @@ function render(focus = true) {
   const trip = tripId && snapshot.trips.find(row => row.id === tripId);
   const ctx = context(route, trip, token);
   const section = parts[2];
-  const tab = Boolean(trip && parts.length === 3 && sections.some(([key]) => key === section));
+  const tab = Boolean(trip && (parts.length === 3 && sections.some(([key]) => key === section) ||
+    section === 'notes' && parts[3] === 'quick' && parts.length === 4));
   const homePage = !parts.length && !route.query.has('past');
   const overviewPage = trip && parts.length === 2;
   busyForm = undefined;
@@ -207,13 +208,15 @@ function render(focus = true) {
     view = ['Pagina non disponibile', empty('Impossibile aprire questa pagina', storageMessage(error), nav('Torna ai viaggi', '/'))];
   }
   [currentLabel] = view;
-  const brand = nav([el('span', { class: 'brand-mark' }, icon('compass', 24)), el('span', { class: 'wordmark' }, 'ithaca.')], '/',
+  const brand = nav([el('img', { class: 'brand-mark', src: './assets/icon-512.png', width: 36, height: 36, alt: '' }),
+    el('span', { class: 'wordmark' }, 'ithaca.')], '/',
     { class: 'brand', ariaLabel: 'Ithaca, I miei viaggi' });
   const backTarget = () => {
     if (overviewPage || !trip && parts.length < 2) return ['/','I miei viaggi'];
     if (parts[0] === 'settings') return ['/settings', 'Impostazioni'];
     if (!trip) return ['/', 'I miei viaggi'];
     if (tab || section === 'edit' || section === 'search') return [tripPath(trip.id), 'Riepilogo'];
+    if (section === 'notes' && parts[3] === 'category') return [tripPath(trip.id, 'notes/categories'), 'Categorie e informazioni'];
     if (section === 'notes' || section === 'info' && parts[3] === 'new') return [tripPath(trip.id, 'notes'), 'Note'];
     if (section === 'info' && parts[4] === 'edit') return [infoUrl(trip.id, parts[3]), 'Informazione'];
     if (section === 'itinerary') return [tripPath(trip.id, 'itinerary'), 'Itinerario'];

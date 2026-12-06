@@ -13,7 +13,7 @@ const mime = {
   '.wasm': 'application/wasm', '.ttf': 'font/ttf', '.woff2': 'font/woff2'
 };
 
-export async function serve({ port = 0, build = () => '', directory = root, tls } = {}) {
+export async function serve({ port = 0, build = () => '', directory = root, tls, readAsset = path => readFile(resolve(directory, path)) } = {}) {
   const handler = async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
@@ -22,7 +22,7 @@ export async function serve({ port = 0, build = () => '', directory = root, tls 
       if (!pathname.startsWith(mount) || !visible.test(path) || path.split('/').includes('..') || !['GET', 'HEAD'].includes(req.method)) {
         res.writeHead(404).end('Pagina non trovata'); return;
       }
-      let data = await readFile(resolve(directory, path));
+      let data = await readAsset(path);
       if (path === 'sw-assets.js' && build()) data = Buffer.concat([data, Buffer.from('\nself.ITHACA_BUILD += ' + JSON.stringify(build()) + ';\n')]);
       res.writeHead(200, {
         'Content-Type': mime[extname(path)] ?? 'application/octet-stream',

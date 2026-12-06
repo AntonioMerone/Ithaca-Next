@@ -1,9 +1,11 @@
 import { tripPath, withQuery } from '../router.js';
 import { today, tripTiming, fullDate, shortDate, nights, nextDeparture, formatMoment, difference } from '../dates.js';
-import { palette, clean, optional, validateDates, requireValue } from '../model.js';
+import { tripPalette, clean, optional, validateDates, requireValue } from '../model.js';
 import { logistics, legTitle, legLabel } from '../projections.js';
+import { expenseTotals, formatMoney } from '../money.js';
+import { defaultCurrency } from '../preferences.js';
 import { compressCover } from '../files.js';
-import { el, icon, action, iconNav, nav, title, sectionTitle, muted, empty, input, select, field, group, submit, line, list,
+import { el, icon, action, nav, title, sectionTitle, muted, input, field, group, submit, line, list,
   toolbar, join, countLabel, menu, menuButton, menuLink, form, confirmAction } from '../ui.js';
 
 export const sections = [
@@ -27,6 +29,13 @@ function cover(ctx, trip) {
   return meta ? ctx.coverImage(meta.id) : null;
 }
 
+function tripHero(ctx, trip, preview = false) {
+  const photo = cover(ctx, trip);
+  return el('div', { class: 'trip-hero ' + trip.color + (photo ? ' with-cover' : '') + (preview ? ' trip-color-preview' : '') }, photo,
+    el('div', { class: 'trip-hero-content' }, el('p', { class: 'eyebrow' }, preview ? 'Anteprima della testata' : 'Riepilogo'),
+      el(preview ? 'p' : 'h1', { class: preview ? 'trip-preview-name' : null }, trip.name)));
+}
+
 async function removeTrip(ctx, trip) {
   const items = ctx.snapshot.items.filter(row => row.tripId === trip.id).length;
   const docs = ctx.snapshot.files.filter(row => row.tripId === trip.id).length;
@@ -46,9 +55,31 @@ async function removeTrip(ctx, trip) {
 
 export const tripMenu = (ctx, trip, report = false) => menu('Menu di ' + trip.name, [
   menuLink('Modifica viaggio', tripPath(trip.id, 'edit')),
+  menuLink('Colore del viaggio', withQuery(tripPath(trip.id, 'edit'), { field: 'color' })),
   report && menuLink('Esporta backup', withQuery('/settings/backup', { trip: trip.id })),
   menuButton('Elimina viaggio', () => removeTrip(ctx, trip), true)
 ]);
+
+function colorPicker(ctx, trip, name) {
+  const preview = tripHero(ctx, trip, true);
+  let color = trip.color;
+  const samples = Object.entries(tripPalette).map(([key, [label, hex]]) =>
+    el('label', { class: 'trip-swatch' },
+      input('color', key, { type: 'radio', checked: key === color, onChange: () => {
+        preview.classList.replace(color, key);
+        color = key;
+      } }),
+      el('span', { class: 'trip-swatch-dot', style: '--swatch:' + hex, 'aria-hidden': 'true' }),
+      el('span', {}, label)));
+  const controls = el('fieldset', { class: 'trip-colors' }, el('legend', {}, 'Colore del viaggio'),
+    el('div', { class: 'trip-swatches' }, samples), preview);
+  name.addEventListener('input', () => { preview.querySelector('.trip-preview-name').textContent = clean(name.value) || trip.name; });
+  if (ctx.route.query.get('field') === 'color') requestAnimationFrame(() => {
+    controls.querySelector('input:checked')?.focus({ preventScroll: true });
+    controls.scrollIntoView({ block: 'nearest' });
+  });
+  return controls;
+}
 
 function tripCard(ctx, entry, label, lead = false) {
   const { trip, timing } = entry;
@@ -168,11 +199,14 @@ export function tripEditor(ctx, trip) {
   field('Nome del viaggio', name),
   group(field('Partenza', start), field('Ritorno', end)), dateError,
   !editing && muted('Puoi aggiungere le date anche più avanti.'),
-  editing && field('Colore', select('color', trip.color, Object.entries(palette).map(([key, data]) => [key, data[0]]))),
+  editing && colorPicker(ctx, trip, name),
   editing && existingCover && el('div', { class: 'cover-thumb' }, existingCover),
   editing && field('Foto di copertina', coverInput),
   existingCover && el('label', { class: 'check-label' }, removeCover, 'Rimuovi copertina'),
-  toolbar(save));
+  toolbar(save, editing && action('Annulla', () => {
+    ctx.clean();
+    ctx.back(tripPath(trip.id));
+  })));
   ctx.watchForm(body);
   return [heading, el('div', { class: 'narrow stack' }, title(heading), el('div', { class: 'panel form-panel' }, body),
     trip?.legacy && el('details', { class: 'panel section-panel disclosure' }, el('summary', {}, 'Dati originali di Ithaca'),
@@ -207,7 +241,21 @@ function expandable(key, rows, display, important) {
   return [shown, button];
 }
 
-export function summary(ctx) {
+function expenseCard(ctx, path) {
+  const totals = expenseTotals(ctx.data.items);
+  const codes = totals.size ? [...totals.keys()].sort() : [defaultCurrency()];
+  return nav([
+    el('div', { class: 'summary-costs' }, codes.map(code => {
+      const amounts = totals.get(code);
+      return el('div', { class: 'summary-cost' },
+        el('strong', {}, formatMoney(amounts?.total ?? 0n, code)),
+        amounts?.paid > 0n && el('small', {}, 'Pagato ' + formatMoney(amounts.paid, code)));
+    })),
+    muted('Totale spese')
+  ], path, { class: 'stat panel summary-expenses' });
+}
+
+export function summary(ctx, notes) {
   const trip = ctx.trip;
   const path = suffix => tripPath(trip.id, suffix);
   const timing = tripTiming(trip);
@@ -229,18 +277,20 @@ export function summary(ctx) {
       [shortDate(stay.inDate), shortDate(stay.outDate)].filter(Boolean).join(' – '), nn !== null ? countLabel(nn, 'notte', 'notti') : ''),
     infoUrl(trip.id, item.id), { icon: 'bed', after: attachmentsBadge(ctx, item) ?? icon('right', 16) });
   };
-  const photo = cover(ctx, trip);
   const dateCard = (label, date) => el('span', { class: 'date-column' }, el('span', { class: 'eyebrow' }, label),
     el('strong', {}, date ? date.slice(-2).replace(/^0/, '') : 'Da definire'), date && el('span', {}, fullDate(date)));
   return ['Riepilogo', el('div', { class: 'stack summary' },
-    el('div', { class: 'trip-hero ' + trip.color + (photo ? ' with-cover' : '') }, photo,
-      el('div', { class: 'trip-hero-content' }, el('p', { class: 'eyebrow' }, 'Riepilogo'), el('h1', {}, trip.name))),
+    tripHero(ctx, trip),
     nav([dateCard('Partenza', trip.startDate), dateCard('Ritorno', trip.endDate),
       el('span', { class: 'date-edit' }, icon('edit', 18), trip.startDate && trip.endDate ? 'Modifica date' : 'Aggiungi date')], path('edit'),
     { class: 'panel date-panel' }),
-    (timing.label || timing.duration) && el('div', { class: 'summary-stats' },
-      timing.label && el('div', { class: 'stat panel' }, el('strong', {}, timing.departure || timing.label), timing.departure && muted(timing.label)),
-      timing.duration > 0 && el('div', { class: 'stat panel' }, el('strong', {}, countLabel(timing.duration, 'giorno', 'giorni')), muted('Durata del viaggio'))),
+    el('div', { class: 'summary-stats' },
+      el('div', { class: 'stat panel' }, el('strong', {}, timing.departure || timing.label || 'Da definire'),
+        timing.departure ? muted(timing.label) : !timing.label && muted('Giorni alla partenza')),
+      el('div', { class: 'stat panel' }, el('strong', {}, timing.duration > 0 ? countLabel(timing.duration, 'giorno', 'giorni') : 'Da definire'),
+        muted('Durata del viaggio')),
+      expenseCard(ctx, path('expenses'))),
+    notes,
     el('div', { class: 'logistics-grid' },
       el('section', { class: 'panel section-panel' }, sectionTitle('Voli e trasporti'),
         transports.length ? expandable('summary-transport', transports, transit, row => row === next) : muted('Aggiungi le tratte principali del viaggio.'),

@@ -42,7 +42,7 @@ async function removeCategory(ctx, category) {
   await ctx.run(async () => {
     await ctx.repo.deleteCategory(ctx.trip.id, category.id);
     await ctx.refresh();
-    if (ctx.route.parts[3] === 'category') ctx.back(tripPath(ctx.trip.id, 'notes'));
+    if (ctx.route.parts[3] === 'category') ctx.back(tripPath(ctx.trip.id, 'notes/categories'));
     else ctx.redraw();
     ctx.toast('Categoria eliminata.');
   });
@@ -116,11 +116,9 @@ export function itemRow(ctx, item, options = {}) {
     { before: checkbox, after: [attachmentsBadge(ctx, item), itemMenu, !options.controls && icon('right', 16)] });
 }
 
-export function notesHome(ctx) {
+export function categoriesHome(ctx) {
   const trip = ctx.trip;
-  const pending = ctx.data.items.filter(row => row.check === false).length;
-  const preview = ctx.data.notes[0]?.text;
-  const search = searchInput('note-search', ctx.route.query.get('q') ?? '', 'Cerca nelle note');
+  const search = searchInput('note-search', ctx.route.query.get('q') ?? '', 'Cerca categorie e informazioni');
   const results = el('div', { class: 'stack small-gap' });
   function populate() {
     const query = search.value;
@@ -136,11 +134,7 @@ export function notesHome(ctx) {
   }
   search.addEventListener('input', () => { ctx.query({ q: search.value }); populate(); });
   populate();
-  return ['Note', el('div', { class: 'stack' }, title('Note', trip.name),
-    el('div', { class: 'two-col' },
-      el('div', { class: 'panel feature-card' }, line('Appunti veloci', preview || 'Un pensiero o un promemoria', tripPath(trip.id, 'notes/quick'), { icon: 'edit', color: 'terracotta' })),
-      el('div', { class: 'panel feature-card' }, line('Cose da fare', pending ? pending + ' da completare' : 'Nessuna voce da completare',
-        tripPath(trip.id, 'notes/todo'), { icon: 'check', color: 'oliva' }))),
+  return ['Categorie e informazioni', el('div', { class: 'stack' }, title('Categorie e informazioni', trip.name),
     sectionTitle('Le tue categorie', action('Nuova categoria', () => categoryDialog(ctx), { icon: 'plus', class: 'plain' })),
     search, results)];
 }
@@ -189,47 +183,94 @@ export function checklist(ctx) {
     toolbar(nav('Aggiungi cosa da fare', newInfo(ctx.trip.id, { field: 'check' }), { class: 'button primary', icon: 'plus' })))];
 }
 
+function saveNote(ctx, data, existing) {
+  const text = clean(data.get('text'));
+  requireValue(text, 'Scrivi una nota.');
+  return ctx.repo.saveNote({ ...(existing ?? record({ tripId: ctx.trip.id })), text }, !existing);
+}
+
+function quickNoteDialog(ctx) {
+  const text = area('text', '', { placeholder: 'Scrivi una nota…', required: true, autofocus: true });
+  const editor = form(async data => {
+    const close = box.querySelector('[aria-label="Chiudi"]');
+    close.disabled = true;
+    try {
+      await saveNote(ctx, data);
+      await ctx.refresh();
+      ctx.clean();
+      box.close();
+      ctx.redraw('summary-add-note');
+      ctx.toast('Nota salvata.');
+    } catch (error) { throw ctx.formError(error); }
+    finally { close.disabled = false; }
+  }, field('Testo della nota', text), toolbar(submit('Salva'), action('Annulla', () => box.close())));
+  const box = dialog('Aggiungi nota', editor);
+  box.addEventListener('cancel', event => { if (editor.dataset.busy) event.preventDefault(); });
+  box.addEventListener('close', () => { if (ctx.active()) ctx.clean(); }, { once: true });
+  ctx.cleanup(() => { if (box.open) box.close(); });
+  ctx.watchForm(editor);
+}
+
+export function notesSummary(ctx) {
+  const path = tripPath(ctx.trip.id, 'notes');
+  const recent = ctx.data.notes.slice(0, 2);
+  const add = action('Aggiungi nota', () => quickNoteDialog(ctx), {
+    class: 'plain', icon: 'plus', attrs: { 'data-focus': 'summary-add-note' }
+  });
+  return el('section', { class: 'panel section-panel summary-notes', 'aria-labelledby': 'summary-notes-title' },
+    el('div', { class: 'section-heading' }, el('h2', { id: 'summary-notes-title' }, 'Note'),
+      toolbar(add, recent.length > 0 && nav('Tutte le note', path, { class: 'button plain' }))),
+    recent.length ? list(recent.map(note => {
+      const text = note.text.replace(/\s+/gu, ' ').trim();
+      const preview = text.length > 160 ? text.slice(0, 157).trimEnd() + '…' : text;
+      return line(preview, el('time', { datetime: note.createdAt }, when(note.createdAt)),
+        withQuery(path, { note: note.id }), { icon: 'edit', color: 'terracotta' });
+    })) : muted('Nessuna nota inserita'));
+}
+
 export function quickNotes(ctx) {
   const tripId = ctx.trip.id;
-  const path = tripPath(tripId, 'notes/quick');
+  const path = tripPath(tripId, 'notes');
   const focusId = ctx.route.query.get('note');
   const editId = ctx.route.query.get('edit');
   const editing = ctx.data.notes.find(row => row.id === editId);
-  const search = searchInput('quick-search', ctx.route.query.get('q') ?? '', 'Cerca negli appunti');
+  const search = searchInput('quick-search', ctx.route.query.get('q') ?? '', 'Cerca nelle note');
   const results = el('div', { class: 'stack small-gap' });
-  const inputArea = area('text', editing?.text ?? '', { placeholder: 'Scrivi un appunto…', required: true, 'aria-label': 'Testo dell’appunto', 'data-focus': 'quick-note' });
+  const inputArea = area('text', editing?.text ?? '', { placeholder: 'Scrivi una nota…', required: true, 'aria-label': 'Testo della nota', 'data-focus': 'quick-note' });
   const quickForm = form(async data => {
     try {
-      await ctx.repo.saveNote({ ...(editing ?? record({ tripId })), text: clean(data.get('text')) }, !editing);
+      await saveNote(ctx, data, editing);
       ctx.clean();
-      ctx.query({ edit: null });
+      ctx.query({ edit: null, note: null, q: null });
       await ctx.refresh();
       ctx.redraw('quick-note');
-      ctx.toast('Appunto salvato.');
+      ctx.toast('Nota salvata.');
     } catch (error) { throw ctx.formError(error); }
-  }, inputArea, toolbar(submit(editing ? 'Salva modifiche' : 'Salva appunto'), editing &&
+  }, inputArea, toolbar(submit(editing ? 'Salva modifiche' : 'Salva nota'), editing &&
     action('Annulla modifica', () => { ctx.clean(); ctx.query({ edit: null }); ctx.redraw(); })));
   ctx.watchForm(quickForm);
   const remove = async row => {
-    if (!await confirmAction('Eliminare l’appunto?', 'L’appunto verrà rimosso dal viaggio.', 'Elimina appunto')) return;
+    if (!await confirmAction('Eliminare la nota?', 'La nota verrà rimossa dal viaggio.', 'Elimina nota')) return;
     await ctx.run(async () => {
       await ctx.repo.deleteNote(tripId, row.id);
       await ctx.refresh();
       ctx.redraw();
-      ctx.toast('Appunto eliminato.');
+      ctx.toast('Nota eliminata.');
     });
   };
   function populate() {
     const shown = ctx.data.notes.filter(row => matches(search.value, row.text));
     results.replaceChildren(...(shown.length ? shown.map(row => el('article', { class: 'panel note-card' + (row.id === focusId ? ' highlighted' : ''), id: 'note-' + row.id },
       el('div', { class: 'note-header' }, el('time', { datetime: row.createdAt }, when(row.createdAt)),
-        menu('Menu appunto', [menuLink('Modifica', withQuery(path, { edit: row.id })),
+        menu('Menu nota', [menuLink('Modifica', withQuery(path, { edit: row.id })),
           menuLink('Trasforma in informazione', newInfo(tripId, { note: row.id })), menuButton('Elimina', () => remove(row), true)])),
-      el('p', { class: 'prose' }, row.text))) : [empty('Nessun appunto', search.value ? 'Prova con un termine diverso.' : 'Scrivi il primo appunto qui sopra.')]));
+      el('p', { class: 'prose' }, row.text))) : [empty('Nessuna nota', search.value ? 'Prova con un termine diverso.' : null)]));
   }
   search.addEventListener('input', () => { ctx.query({ q: search.value }); populate(); });
   populate();
   if (focusId || editId) requestAnimationFrame(() => (editId ? inputArea : document.getElementById('note-' + focusId))?.scrollIntoView({ block: 'center' }));
-  return ['Appunti veloci', el('div', { class: 'stack narrow' }, title('Appunti veloci', ctx.trip.name),
-    el('div', { class: 'panel form-panel' }, quickForm), search, results)];
+  return ['Note', el('div', { class: 'stack narrow' }, title('Note', ctx.trip.name),
+    el('div', { class: 'panel form-panel' }, quickForm),
+    toolbar(nav('Categorie e informazioni', tripPath(tripId, 'notes/categories'), { icon: 'folder' }),
+      nav('Cose da fare', tripPath(tripId, 'notes/todo'), { icon: 'check' })), search, results)];
 }

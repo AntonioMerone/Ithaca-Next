@@ -17,7 +17,7 @@ export function search(ctx) {
     if (type === 'item') return line(name, join('Informazione', context), infoUrl(tripId, row.id), { icon: 'book', color: 'terracotta' });
     if (type === 'file') return line(name, join('Documenti', context), path('documents/' + row.id), { icon: 'file', color: 'terra' });
     if (type === 'category') return line(name, 'Categoria delle Note', path('notes/category/' + row.id), { icon: row.icon, color: row.color });
-    if (type === 'note') return line(name.slice(0, 130), 'Appunti veloci', withQuery(path('notes/quick'), { note: row.id }), { icon: 'edit', color: 'terracotta' });
+    if (type === 'note') return line(name.slice(0, 130), 'Note', withQuery(path('notes'), { note: row.id }), { icon: 'edit', color: 'terracotta' });
     if (type === 'event') return line(name, join('Itinerario', eventLabels[row.kind], fullDate(row.date)), dayLink(row.date), { icon: 'calendar', color: 'blu_notte' });
     return line(name, join('Giornata', row.date ? fullDate(row.date) : 'Importata'), row.date ? dayLink(row.date)
       : withQuery(path('itinerary/planning'), { legacy: row.id }), { icon: 'map', color: 'blu_notte' });

@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addDays, dayRange, difference, nights, tripTiming, validDate, zonedInstant, nextDeparture } from '../src/dates.js';
-import { validateDates, validateGraph, newItem, newLeg, newStay, inspectFile, safeLink } from '../src/model.js';
+import { validateDates, validateGraph, validateRecord, newItem, newLeg, newStay, inspectFile, safeLink, palette, tripPalette } from '../src/model.js';
 import { createCost, payment, expenseTotals, formatMoney, parseMinor } from '../src/money.js';
 import { itinerary, logistics, matches, searchTrip, tripData } from '../src/projections.js';
 import { exportBackup, prepareBackup, readBackup, splitBackup } from '../src/backup.js';
 import { classicZipMax, fitsSingleZip } from '../src/zip-write.js';
 import { readLegacy } from '../src/legacy.js';
 import { zipSync } from '../vendor/fflate-0.8.2.mjs';
-import { demo, samplePdf } from './fixtures.mjs';
+import { demo, samplePdf, samplePng } from './fixtures.mjs';
 
 test('Date bisestili, durata inclusiva, notti e cambi di ora', () => {
   assert.equal(validDate('2024-02-29'), true);
@@ -161,6 +161,32 @@ test('Compatibilità con un backup v1 sintetico con impronte Web Crypto', async 
   const first = restored.records.files.find(file => file.name === records.files[0].name);
   assert.deepEqual(new Uint8Array(await restored.blobs.get(first.id).arrayBuffer()),
     new Uint8Array(await blobs.get(records.files[0].id).arrayBuffer()));
+});
+
+test('Palette viaggi retrocompatibile e round trip di colore, note e copertina', async () => {
+  const photo = new Blob([samplePng()], { type: 'image/png' });
+  const fixture = demo('2027-10-01', photo);
+  const { records, blobs, trip } = fixture;
+  assert.equal(Object.keys(tripPalette).length, 10);
+  for (const [key, [, hex]] of Object.entries(palette)) assert.equal(tripPalette[key][1], hex);
+  const paris = fixture.rows.get('Parigi').trip;
+  paris.color = 'bordeaux';
+  trip.color = 'azzurro';
+  assert.doesNotThrow(() => validateGraph(records));
+  assert.throws(() => validateRecord('categories', { ...records.categories[0], color: 'bordeaux' }), /Colore non valido/);
+  records.notes[0].createdAt = '2027-03-01T10:00:00.000Z';
+  records.notes[0].updatedAt = '2027-07-01T10:00:00.000Z';
+  records.notes[1].createdAt = '2027-04-01T10:00:00.000Z';
+  records.notes[1].updatedAt = '2027-04-01T10:00:00.000Z';
+  const restored = await readBackup(await exportBackup({ ...records, blobs: [...blobs].map(([id, blob]) => ({ id, blob })) }));
+  const restoredParis = restored.records.trips.find(row => row.name === paris.name);
+  const restoredTrip = restored.records.trips.find(row => row.name === trip.name);
+  assert.equal(restoredParis.color, paris.color);
+  assert.equal(restoredTrip.color, trip.color);
+  assert.deepEqual(tripData(restored.records, restoredTrip.id).notes.map(row => row.createdAt),
+    ['2027-04-01T10:00:00.000Z', '2027-03-01T10:00:00.000Z']);
+  const cover = restored.records.covers.find(row => row.tripId === restoredParis.id);
+  assert.deepEqual(new Uint8Array(await restored.blobs.get(cover.id).arrayBuffer()), samplePng());
 });
 
 test('Migrazioni JSON osservate e conservazione delle giornate relative', async () => {

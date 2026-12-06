@@ -5,6 +5,11 @@ export const palette = {
   terracotta: ['Terracotta', '#B56B50'], blu_notte: ['Blu notte', '#293D61'], oliva: ['Oliva', '#667A58'],
   lavanda: ['Lavanda', '#776589'], terra: ['Terra', '#92744C'], petrolio: ['Petrolio', '#244B50']
 };
+export const tripPalette = {
+  ...palette, oliva: ['Verde oliva', palette.oliva[1]], petrolio: ['Verde petrolio', palette.petrolio[1]],
+  bordeaux: ['Bordeaux', '#925565'], ocra: ['Ocra', '#9C753D'],
+  antracite: ['Antracite', '#596265'], azzurro: ['Azzurro', '#557A93']
+};
 export const profiles = { generic: 'Generica', transport: 'Trasporto', stay: 'Soggiorno' };
 export const modes = { flight: 'Aereo', train: 'Treno', bus: 'Autobus', car: 'Auto', ferry: 'Traghetto', taxi: 'Taxi', other: 'Altro' };
 export const roles = { outbound: 'Andata', intermediate: 'Intermedio', return: 'Ritorno' };
@@ -86,7 +91,7 @@ export function validateRecord(store, row) {
     && (row.revision == null || Number.isSafeInteger(row.revision) && row.revision >= 0), 'Record non valido in ' + store + '.');
   if (!['trips', 'suggestions'].includes(store)) requireValue(validId(row.tripId), 'Riferimento al viaggio non valido.');
   if (['trips', 'categories', 'suggestions', 'files'].includes(store)) requireValue(titleValid(row.name), 'Il nome è obbligatorio.');
-  if (['trips', 'categories', 'suggestions'].includes(store)) requireValue(Object.hasOwn(palette, row.color), 'Colore non valido.');
+  if (['trips', 'categories', 'suggestions'].includes(store)) requireValue(Object.hasOwn(store === 'trips' ? tripPalette : palette, row.color), 'Colore non valido.');
   if (store === 'trips') validateDates(row.startDate, row.endDate);
   if (store === 'categories' || store === 'suggestions') {
     requireValue(Object.hasOwn(categoryIcons, row.icon) && maybeText(row.intro), 'Categoria non valida.');

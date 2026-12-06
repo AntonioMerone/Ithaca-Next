@@ -1,4 +1,27 @@
-# Report di consegna Ithaca Next 1.0.1
+# Report di consegna Ithaca Next 1.0.2
+
+## Esito delle cinque modifiche
+
+| Intervento | Risultato |
+|---|---|
+| Totale spese | La terza card bianca del Riepilogo mostra il totale registrato e, quando presente, il pagato per ogni valuta. Apre Spese. Una prenotazione multi-tratta contribuisce una volta sola |
+| Accesso alle Note | Note apre il campo multilinea, Salva nota e l’elenco cronologico dell’archivio esistente. Modifica, eliminazione, ricerca e conversione sono disponibili. Categorie e informazioni e Cose da fare restano due azioni secondarie |
+| Anteprime nel Riepilogo | La card a tutta larghezza mostra le ultime due note con data e ora. Il popup salva nello stesso archivio. Le anteprime aprono il testo integrale nella pagina Note |
+| Asset originali | Logo nell’intestazione, favicon, icona Apple e icone PWA ripresi dalla precedente Ithaca e inclusi nella precache |
+| Colore del viaggio | Dieci campioni nel modulo Modifica viaggio, collegamento dal menu, anteprima in tempo reale, salvataggio e annullamento. Colore indipendente per viaggio e copertina conservata |
+
+Il confronto con lo screenshot di riferimento conferma la testata colorata, la card bianca delle date, la tipografia, lo sfondo crema, le ombre, le icone di sezione e le quattro azioni di navigazione. Sul desktop le tre statistiche sono affiancate e i due riquadri logistici restano in due colonne. Su smartphone la spesa va a tutta larghezza sotto le due statistiche delle date. La card Note precede Voli e trasporti e Dove dormi.
+
+## Asset ufficiali
+
+Copiati dalla cartella `assets/icons` della precedente Ithaca con SHA-256 coincidente per ciascun file. Sono `favicon-32x32.png`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `maskable-192.png` e `maskable-512.png`. L’immagine `icon-512.png` coincide byte per byte con `assets/brand/ithaca-logo.png` e viene usata anche come logo nell’intestazione. Tutti gli asset necessari sono stati reperiti.
+
+## File modificati
+
+- Interfaccia e comportamento in `src/app.js`, `src/views/trips.js`, `src/views/notes.js`, `src/views/search.js` e `assets/app.css`.
+- Palette dei viaggi in `src/model.js`. Versione in `src/preferences.js`, `package.json` e `package-lock.json`.
+- Branding in `assets/`, riferimenti in `index.html` e `manifest.webmanifest`, elenco e versione della cache in `sw-assets.js`.
+- Verifiche in `tests/browser.mjs`, `tests/domain.test.mjs` e `tests/server.mjs`. Documentazione in `README.md` e in questo report. Sei catture di rilascio sono elencate nella sezione Screenshot.
 
 ## Intervento di archiviazione e backup
 
@@ -40,11 +63,11 @@ I gruppi diventano categorie del viaggio. L’adattatore preserva i profili, le 
 
 ## Test automatici di dominio
 
-**9 superati, 0 falliti** con Node.js 24.11.1. La suite copre date, costi, ricerca, integrità dei riferimenti, migrazione JSON, round trip ZIP con un PDF da 10 MB, compatibilità v1 e ricomposizione v2 byte per byte. Verifica anche il rifiuto di archivi alterati, percorsi estranei e parti mancanti, duplicate o appartenenti a un altro insieme.
+La baseline 1.0.1 ha superato **9 prove su 9** prima dell’intervento. La 1.0.2 ha superato **10 prove su 10** con Node.js 24.11.1. La nuova prova verifica il round trip ZIP con nuovi colori, ordine cronologico delle note e copertina byte per byte. Sono state rieseguite tutte le prove su date, costi, ricerca, archivi corrotti, backup in parti e migrazione JSON.
 
 ## Collaudo browser
 
-Microsoft Edge 158.0.4370.61 su Windows. **13 superati, 0 falliti** nella suite di regressione.
+Microsoft Edge 158.0.4370.61 su Windows. Baseline 1.0.1 **13 su 13**. Versione 1.0.2 **17 su 17**.
 
 | Controllo | Esito |
 |---|---|
@@ -56,22 +79,26 @@ Microsoft Edge 158.0.4370.61 su Windows. **13 superati, 0 falliti** nella suite 
 | Esportazione alternativa e condivisione | Errore di memoria iniettato durante la composizione dello ZIP, ripiego in più parti, rifiuto del ripristino incompleto, ripristino completo con impronta intatta e chiamata a Web Share simulata da un gesto attivo |
 | Editor e pagamenti | Trasporto con due tratte e un costo, modifica del pagamento, validazione inline delle date e compressione della copertina |
 | Aggiornamento | Requisiti di installabilità accettati da Edge in un profilo temporaneo, avviso di nuova versione, aggiornamento sospeso durante la modifica, riapertura offline con i dati salvati |
+| Spese nel Riepilogo | Totale zero, EUR e JPY separati, pagato, assenza di doppio conteggio, apertura di Spese e aggiornamento dopo inserimento, modifica ed eliminazione |
+| Note e popup | Apertura diretta, salvataggi consecutivi, rifiuto di testo vuoto, ordine, modifica con data originale, eliminazione, anteprime sincronizzate, ricerca e collegamenti secondari. Popup visibile e utilizzabile a 320 × 360 px con campo focalizzato |
+| Colori | Dieci colori verificati, contrasto del gradiente con il testo, anteprima, annullamento, aggiornamento di homepage e testata, ricaricamento, indipendenza dei viaggi e corrispondenza dei Blob delle copertine |
+| Aggiornamento reale 1.0.1 → 1.0.2 | Build precedente dal commit `586f226`. Stessa origine e scope. Record, impronte dei Blob, metadato di rotazione e preferenza valutaria corrispondenti. Note già salvate disponibili dopo aggiornamento e icone e logo caricati offline |
 
 Il primo PDF grande di prova conteneva un lungo spazio di riempimento dopo l’ultimo oggetto della pagina. PDF.js lo percorreva durante l’anteprima. La fixture definitiva colloca il riempimento in uno stream PDF dichiarato e verifica entrambe le pagine. Lo spazio fisico recuperato e la pressione effettiva di memoria dipendono dal browser. Le prove misurano il rilascio del Blob da IndexedDB e simulano gli errori.
 
 ## Distribuzione statica HTTPS
 
-La cartella `dist/ithaca-next/` contiene 239 file pubblici e licenze. La prova con HTTPS locale e certificato temporaneo ha verificato scope del service worker, tipi dei file, avvio offline e risposte 404 per archivio RAR, backup JSON, temporanei, test, configurazione Git e `node_modules`. Le istruzioni esatte per preparare, committare, inviare e pubblicare i file sono nel [README](README.md). Il workspace non aveva un remoto Git configurato durante la verifica.
+La cartella `dist/ithaca-next/` contiene 241 file pubblici e licenze. La precache rigenerata include 226 risorse. La prova HTTPS locale ha verificato la versione 1.0.2, lo scope del service worker, i tipi di file, l’avvio offline e l’esclusione di archivi personali, test, temporanei, configurazione Git e `node_modules`. Il manifest conserva nome, identificativo, URL iniziale e scope della 1.0.1. Commit, push e pubblicazione manuali sono descritti nel [README](README.md#commit-e-push).
 
 ## Screenshot
 
-[Stato vuoto](screenshots/00-stato-vuoto-mobile.png) · [Homepage desktop](screenshots/01-homepage-desktop.png) · [Riepilogo](screenshots/02-riepilogo-mobile.png) · [Note](screenshots/03-note-mobile.png) · [Itinerario](screenshots/04-itinerario-mobile.png) · [Spese](screenshots/05-spese-mobile.png) · [Documenti](screenshots/06-documenti-mobile.png) · [Visualizzatore PDF](screenshots/07-visualizzatore-pdf-mobile.png) · [Backup](screenshots/08-backup-mobile.png)
+[Riepilogo desktop](screenshots/10-riepilogo-desktop.png) · [Riepilogo smartphone](screenshots/02-riepilogo-mobile.png) · [Note](screenshots/03-note-mobile.png) · [Popup Aggiungi nota](screenshots/09-aggiungi-nota-mobile.png) · [Selezione del colore](screenshots/11-colore-viaggio-mobile.png) · [Homepage con viaggi di colori differenti](screenshots/01-homepage-desktop.png)
 
 ## Verifiche ancora necessarie
 
 Il formato ZIP classico singolo ha una capacità di circa 4 GiB e Ithaca applica un massimo di 10.000 voci per ZIP. La modalità in parti gestisce questi casi entro il limite di 10.000 parti. Restano inoltre i limiti di 30 MB per i metadati JSON e 5 MB per le copertine. L’importazione ammette fino a 64 MiB di espansione per ZIP ricompressi esternamente. Gli ZIP esportati da Ithaca conservano i documenti senza ricomprimerli.
 
-Su iPhone fisico restano da verificare installazione standalone, anteprima di PDF grandi e complessi e HEIC, condivisione verso File, selezione di più parti nel selettore di File, VoiceOver e comportamento con quota o memoria effettivamente esaurite. La prova Edge verifica la preparazione e il passaggio del file all’API simulata. Salvataggio nativo, spazio effettivo e dimensioni condivisibili dipendono dal dispositivo.
+Su iPhone fisico restano da verificare l’icona sulla schermata Home, il popup con la tastiera di iOS, VoiceOver, la modalità standalone, l’anteprima di PDF grandi e HEIC, la condivisione verso File, la selezione di più parti e il comportamento con spazio o memoria effettivamente esauriti. La prova Edge del popup usa un viewport ridotto per simulare lo spazio sottratto dalla tastiera. Per ripristinare un archivio che include uno dei quattro nuovi colori serve la 1.0.2 o una versione successiva.
 
 ## Procedura su iPhone fisico
 
@@ -81,4 +108,4 @@ Su iPhone fisico restano da verificare installazione standalone, anteprima di PD
 4. Attiva la modalità aereo, chiudi l’app e riaprila dalla Home. Controlla che l’archivio e i PDF siano accessibili. Salva un’informazione e un file, chiudi e riapri, quindi controlla che siano ancora presenti.
 5. Se lo spazio lo consente, prepara uno ZIP superiore a 250 MB. Tocca **Condividi → Salva su File** e prova anche **Scarica ZIP**. Ripeti con il backup in parti. Salva l’indice e ogni parte, poi selezionali insieme in **Verifica e importa**. Controlla la seconda copia del viaggio e confronta l’impronta SHA-256 di un originale e della copia esportata.
 6. Su una build successiva nello stesso ambiente, prepara un aggiornamento mentre è aperto un editor con modifiche. Verifica che il comando di aggiornamento resti disabilitato fino al salvataggio o alla chiusura dell’editor. Dopo l’aggiornamento riapri l’app in modalità aereo.
-7. Prova navigazione da tastiera o VoiceOver, testo ingrandito, tastiera aperta, orientamento orizzontale e safe area. Registra modello, versione iOS e l’esito di ogni passaggio.
+7. Nel Riepilogo tocca **Aggiungi nota**, scrivi con tastiera aperta e verifica che **Salva** e **Annulla** restino raggiungibili. Controlla l’icona del progetto nella schermata Home, VoiceOver, testo ingrandito, orientamento orizzontale e safe area. Registra modello, versione iOS e l’esito di ogni passaggio.

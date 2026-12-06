@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, mkdir, open, mkdtemp, unlink, rmdir, stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,11 +11,16 @@ import { chromium } from 'playwright-core';
 import { serve } from './server.mjs';
 import { demo, samplePdf, samplePng } from './fixtures.mjs';
 import { addDays, today } from '../src/dates.js';
+import { formatMoney } from '../src/money.js';
+import { record, tripPalette } from '../src/model.js';
+import { unzipSync } from '../vendor/fflate-0.8.2.mjs';
 
 let server;
 let browser;
 let buildTag = '';
 const screens = new URL('../screenshots/', import.meta.url);
+const releaseScreens = new Set(['01-homepage-desktop.png', '02-riepilogo-mobile.png', '03-note-mobile.png',
+  '09-aggiungi-nota-mobile.png', '10-riepilogo-desktop.png', '11-colore-viaggio-mobile.png']);
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function digestFile(path) {
   const hash = createHash('sha256');
@@ -52,6 +58,7 @@ const tab = (page, name) => link(page.getByRole('navigation', { name: 'Navigazio
 const main = page => page.getByRole('main');
 const byText = (page, text) => page.getByText(text, { exact: true });
 const screenshot = async (page, name) => {
+  if (!releaseScreens.has(name)) return;
   await page.mouse.move(0, 0);
   const original = page.viewportSize();
   const height = await page.evaluate(() => {
@@ -60,7 +67,8 @@ const screenshot = async (page, name) => {
     return document.querySelector('.tabs') ? document.documentElement.scrollHeight : 0;
   });
   if (height > original.height) await page.setViewportSize({ width: original.width, height });
-  try { await page.screenshot({ path: fileURLToPath(new URL(name, screens)), fullPage: true, animations: 'disabled' }); }
+  const fullPage = !await page.locator('dialog[open]').count();
+  try { await page.screenshot({ path: fileURLToPath(new URL(name, screens)), fullPage, animations: 'disabled' }); }
   finally { if (height > original.height) await page.setViewportSize(original); }
 };
 
@@ -99,6 +107,10 @@ for (const width of [320, 375, 390, 430, 768, 1280]) {
       await main(page).getByRole('link', { name: 'Note', exact: true }).click();
       await heading(page, 'Note');
       assert.equal(await tab(page, 'Note').getAttribute('aria-current'), 'page');
+      await page.getByRole('textbox', { name: 'Testo della nota' }).waitFor();
+      await noOverflow(page);
+      await link(page, 'Categorie e informazioni').click();
+      await heading(page, 'Categorie e informazioni');
       await page.getByRole('link', { name: /Generale/ }).click();
       await heading(page, 'Generale');
       assert.equal(await page.getByRole('navigation', { name: 'Navigazione viaggio' }).count(), 0);
@@ -145,18 +157,21 @@ async function seed(page, fixtures) {
   }, { records: fixtures.records, blobs });
 }
 
-async function repositoryState(page) {
-  return page.evaluate(async () => {
+async function repositoryState(page, hashBlobs = false) {
+  return page.evaluate(async hash => {
     const { openDatabase, createRepository } = await import('./src/db.js');
     const db = await openDatabase();
     try {
       const snapshot = await createRepository(db).snapshot(true);
-      return { ...snapshot, blobs: snapshot.blobs.map(x => ({ id: x.id, size: x.blob.size })) };
+      return { ...snapshot, blobs: await Promise.all(snapshot.blobs.map(async ({ id, blob }) => ({
+        id, size: blob.size,
+        ...(hash ? { type: blob.type, sha: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) } : {})
+      }))) };
     } finally { db.close(); }
-  });
+  }, hashBlobs);
 }
 
-test('Edge · Proiezioni, sei schermate demo, PDF offline, download e ripristino ZIP', { timeout: 100_000 }, async () => {
+test('Edge · Proiezioni demo, PDF offline, download e ripristino ZIP', { timeout: 100_000 }, async () => {
   const { context, page, errors } = await setup(1280, 960);
   try {
     const year = today();
@@ -173,6 +188,7 @@ test('Edge · Proiezioni, sei schermate demo, PDF offline, download e ripristino
     await screenshot(page, '01-homepage-desktop.png');
     await link(page, 'Apri Giappone').click();
     await heading(page, 'Giappone');
+    await screenshot(page, '10-riepilogo-desktop.png');
     await page.setViewportSize({ width: 390, height: 844 });
     await noOverflow(page);
     await screenshot(page, '02-riepilogo-mobile.png');
@@ -281,24 +297,22 @@ test('Edge · Categorie indipendenti, checklist, conversione atomica e cancellaz
     await byText(page, 'Acquistare una eSIM').waitFor();
     await page.goBack();
     await heading(page, 'Note');
-    await page.getByRole('link', { name: /Appunti veloci/ }).click();
-    await heading(page, 'Appunti veloci');
-    await page.getByRole('textbox', { name: 'Testo dell’appunto' }).fill('Appunto da convertire\nRiga successiva');
-    await button(page, 'Salva appunto').click();
+    await page.getByRole('textbox', { name: 'Testo della nota' }).fill('Appunto da convertire\nRiga successiva');
+    await button(page, 'Salva nota').click();
     const savedNote = page.locator('.note-card').filter({ hasText: 'Appunto da convertire' });
-    await savedNote.getByRole('button', { name: 'Menu appunto' }).click();
+    await savedNote.getByRole('button', { name: 'Menu nota' }).click();
     await savedNote.getByRole('link', { name: 'Trasforma in informazione' }).click();
     await heading(page, 'Trasforma in informazione');
     await page.getByLabel('Categoria', { exact: true }).selectOption({ label: 'Musei e templi' });
     await button(page, 'Salva informazione').click();
     await button(page, 'Trasforma appunto').click();
-    await heading(page, 'Appunti veloci');
+    await heading(page, 'Note');
     const afterConversion = await repositoryState(page);
     assert.equal(afterConversion.notes.some(row => row.text.startsWith('Appunto da convertire')), false);
     assert.equal(afterConversion.items.filter(row => row.title === 'Appunto da convertire').length, 1);
     const paris = fixture.rows.get('Parigi').trip;
-    await page.goto(server.url + '#/trip/' + paris.id + '/notes');
-    await heading(page, 'Note');
+    await page.goto(server.url + '#/trip/' + paris.id + '/notes/categories');
+    await heading(page, 'Categorie e informazioni');
     await button(page, 'Nuova categoria').click();
     await page.getByLabel('Nome', { exact: true }).fill('Musei');
     await button(page, 'Musei e templi').click();
@@ -309,8 +323,8 @@ test('Edge · Categorie indipendenti, checklist, conversione atomica e cancellaz
     await page.getByLabel('Nome', { exact: true }).fill('Musei di Parigi');
     await button(page, 'Salva categoria').click();
     await byText(page, 'Musei di Parigi').waitFor();
-    await page.goto(server.url + '#' + path + '/notes');
-    await heading(page, 'Note');
+    await page.goto(server.url + '#' + path + '/notes/categories');
+    await heading(page, 'Categorie e informazioni');
     await byText(page, 'Musei e templi').waitFor();
     await button(page, 'Menu categoria Musei e templi').click();
     await page.locator('.menu[open]').getByRole('button', { name: 'Elimina categoria' }).click();
@@ -346,7 +360,7 @@ test('Edge · Categorie indipendenti, checklist, conversione atomica e cancellaz
 test('Edge · Migrazione IndexedDB 1→2, quota simulata e rollback transazionale', { timeout: 55_000 }, async () => {
   const { context, page, errors } = await setup(768);
   try {
-    await page.goto(server.url + 'assets/icon.svg');
+    await page.goto(server.url + 'assets/favicon-32x32.png');
     await page.evaluate(async () => {
       const { databaseName, upgradeSchema } = await import('/ithaca-next/src/db.js');
       const { record, generalCategory } = await import('/ithaca-next/src/model.js');
@@ -611,7 +625,8 @@ test('Edge · Editor multi-tratta, costi e pagamenti aggiornati nelle proiezioni
     await heading(page, 'Dalla costa al Giappone');
     await byText(page, 'Roma → Tokyo').waitFor();
     await byText(page, 'Tokyo → Roma').waitFor();
-    assert.equal(await main(page).getByText(/140,50/).count(), 0);
+    await page.locator('.summary-expenses').getByText(/140,50/).waitFor();
+    assert.equal(await page.locator('.logistics-grid').getByText(/140,50/).count(), 0);
     await link(main(page), 'Spese').click();
     await heading(page, 'Spese');
     assert.equal(await page.getByRole('link', { name: /Prenotazione A\/R/ }).count(), 1);
@@ -673,4 +688,308 @@ test('Edge · Aggiornamento PWA attende l’editor, mantiene IndexedDB e riparte
     assert.equal(state.trips.some(row => row.name === 'Prova aggiornamento'), true);
     assert.deepEqual(errors, []);
   } finally { buildTag = ''; await context.close(); }
+});
+
+test('Edge · Totale spese nel Riepilogo, valute separate e aggiornamento dopo CRUD', { timeout: 55_000 }, async () => {
+  const { context, page, errors } = await setup(1280);
+  try {
+    await page.goto(server.url);
+    await heading(page, 'I miei viaggi');
+    const example = demo();
+    await seed(page, example);
+    await page.reload();
+    await link(page, 'Apri Parigi').click();
+    const card = page.locator('.summary-expenses');
+    await byText(card, formatMoney(0n, 'EUR')).waitFor();
+    await page.goto(server.url + '#/trip/' + example.trip.id);
+    const shows = value => byText(card, formatMoney(value, 'EUR')).waitFor();
+    await shows(235000);
+    await byText(card, formatMoney(15500, 'JPY')).waitFor();
+    await byText(card, 'Pagato ' + formatMoney(143000, 'EUR')).waitFor();
+    assert.deepEqual(await main(page).locator('.summary').evaluate(node => [...node.children].map(element => element.classList[0])),
+      ['trip-hero', 'panel', 'summary-stats', 'panel', 'logistics-grid', 'section-grid']);
+    const aligned = await page.locator('.summary-stats').evaluate(element => {
+      const positions = [...element.children].map(card => card.getBoundingClientRect().top);
+      return positions.length === 3 && positions.every(top => top === positions[0]);
+    });
+    assert.equal(aligned, true);
+    const amountLines = await card.locator('strong').evaluateAll(nodes => nodes.map(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return range.getClientRects().length;
+    }));
+    assert.deepEqual(amountLines, [1, 1]);
+    await page.getByRole('link', { name: /Totale spese/ }).click();
+    await heading(page, 'Spese');
+    await link(page, 'Aggiungi spesa').click();
+    await page.getByLabel('Titolo', { exact: true }).fill('Costo di collaudo');
+    await page.getByLabel('Importo totale').fill('50');
+    await button(page, 'Salva informazione').click();
+    await byText(page, 'Costo di collaudo').waitFor();
+    await tab(page, 'Riepilogo').click();
+    await shows(240000);
+    await page.getByRole('link', { name: /Totale spese/ }).click();
+    await button(page, 'Modifica costo di Costo di collaudo').click();
+    await page.getByRole('dialog').getByLabel('Importo totale').fill('75');
+    await button(page, 'Salva costo').click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await tab(page, 'Riepilogo').click();
+    await shows(242500);
+    await page.getByRole('link', { name: /Totale spese/ }).click();
+    await page.getByRole('link', { name: /Costo di collaudo/ }).click();
+    await button(page, 'Menu informazione').click();
+    await page.locator('.menu[open]').getByRole('button', { name: 'Elimina informazione' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Elimina informazione' }).click();
+    await heading(page, 'Spese');
+    await tab(page, 'Riepilogo').click();
+    await shows(235000);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Edge · Note dirette e cronologiche, modifica, anteprime e popup a viewport ridotto', { timeout: 55_000 }, async () => {
+  const { context, page, errors } = await setup(390, 844);
+  try {
+    await page.goto(server.url);
+    await heading(page, 'I miei viaggi');
+    const example = demo();
+    await seed(page, example);
+    await page.reload();
+    await link(page, 'Apri Islanda').click();
+    const preview = page.getByRole('region', { name: 'Note', exact: true });
+    await byText(preview, 'Nessuna nota inserita').waitFor();
+    assert.equal(await link(preview, 'Tutte le note').count(), 0);
+    await page.goto(server.url + '#/trip/' + example.trip.id);
+    await heading(page, 'Giappone');
+    await button(preview, 'Aggiungi nota').click();
+    const popup = page.getByRole('dialog', { name: 'Aggiungi nota' });
+    const popupText = popup.getByRole('textbox', { name: 'Testo della nota' });
+    await popupText.fill('Controllare la prenotazione del ristorante.');
+    await screenshot(page, '09-aggiungi-nota-mobile.png');
+    await page.setViewportSize({ width: 320, height: 360 });
+    assert.equal(await popupText.evaluate(node => document.activeElement === node), true);
+    await noOverflow(page);
+    const popupBounds = await popup.boundingBox();
+    assert.ok(popupBounds.y >= 0 && popupBounds.y + popupBounds.height <= 360);
+    await button(popup, 'Annulla').click();
+    await popup.waitFor({ state: 'hidden' });
+    assert.equal((await repositoryState(page)).notes.length, example.records.notes.length);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await button(preview, 'Aggiungi nota').click();
+    const long = 'Nota rapida multilinea\n' + 'Prova di un testo con molte parole. '.repeat(12) + 'Finale integrale.';
+    await popupText.fill(long);
+    await button(popup, 'Salva').click();
+    await popup.waitFor({ state: 'hidden' });
+    await preview.getByRole('link', { name: /Nota rapida multilinea/ }).waitFor();
+    assert.equal(await preview.locator('.row').count(), 2);
+    assert.equal(await preview.locator('time[datetime]').count(), 2);
+    assert.match(await preview.locator('.row-copy strong').first().innerText(), /…$/u);
+    const previewPath = await preview.getByRole('link', { name: /Nota rapida multilinea/ }).getAttribute('href');
+    assert.match(previewPath, /\/notes\?note=/);
+    await preview.getByRole('link', { name: /Nota rapida multilinea/ }).click();
+    await heading(page, 'Note');
+    await page.locator('.note-card.highlighted').getByText(/Finale integrale\./).waitFor();
+    const editor = page.getByRole('textbox', { name: 'Testo della nota' });
+    await editor.fill('   ');
+    await button(page, 'Salva nota').click();
+    await page.getByRole('alert').getByText('Scrivi una nota.').waitFor();
+    for (const text of ['Primo inserimento diretto', 'Secondo inserimento diretto']) {
+      await editor.fill(text);
+      await button(page, 'Salva nota').click();
+      await byText(page, text).waitFor();
+      assert.equal(await editor.inputValue(), '');
+      assert.equal(await editor.evaluate(node => document.activeElement === node), true);
+    }
+    const list = page.locator('.note-card');
+    const direct = list.filter({ hasText: 'Secondo inserimento diretto' });
+    const stamp = await direct.locator('time').getAttribute('datetime');
+    assert.match(await list.first().innerText(), /Secondo inserimento diretto/);
+    await button(direct, 'Menu nota').click();
+    await link(direct, 'Modifica').click();
+    await editor.fill('Seconda nota modificata\nCon una seconda riga.');
+    await button(page, 'Salva modifiche').click();
+    const edited = list.filter({ hasText: 'Seconda nota modificata' });
+    await edited.waitFor();
+    assert.equal(await edited.locator('time').getAttribute('datetime'), stamp);
+    assert.equal(await list.filter({ hasText: 'Valutare una giornata a Nara' }).count(), 1);
+    await tab(page, 'Riepilogo').click();
+    const updated = preview.getByRole('link', { name: /Seconda nota modificata/ });
+    await updated.waitFor();
+    await link(preview, 'Tutte le note').click();
+    await heading(page, 'Note');
+    await button(edited, 'Menu nota').click();
+    await page.locator('.menu[open]').getByRole('button', { name: 'Elimina', exact: true }).click();
+    await button(page.getByRole('dialog'), 'Elimina nota').click();
+    await edited.waitFor({ state: 'hidden' });
+    await tab(page, 'Riepilogo').click();
+    await preview.getByRole('link', { name: /Nota rapida multilinea/ }).waitFor();
+    assert.equal(await updated.count(), 0);
+    await link(preview, 'Tutte le note').click();
+    await link(page, 'Cerca nel viaggio').click();
+    await page.getByRole('searchbox').fill('Nara');
+    await page.getByRole('link', { name: /Valutare una giornata a Nara/ }).click();
+    await page.locator('.note-card.highlighted').getByText(/Valutare una giornata a Nara/).waitFor();
+    await page.goto(server.url + '#/trip/' + example.trip.id + '/notes/quick');
+    await editor.waitFor();
+    await link(page, 'Categorie e informazioni').waitFor();
+    await link(page, 'Cose da fare').waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+const contrast = (background, foreground) => {
+  const luminance = rgb => rgb.map(value => value / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
+    .reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
+  return (luminance(foreground) + .05) / (luminance(background) + .05);
+};
+
+test('Edge · Dieci colori, contrasto, anteprima, annullamento e salvataggio con copertina', { timeout: 55_000 }, async () => {
+  const { context, page, errors } = await setup(390, 900);
+  try {
+    const cover = new Blob([await readFile(new URL('../assets/icon-192.png', import.meta.url))], { type: 'image/png' });
+    const example = demo(today(), cover);
+    const original = example.rows.get('Parigi').trip;
+    await page.goto(server.url);
+    await heading(page, 'I miei viaggi');
+    await seed(page, example);
+    await page.reload();
+    await link(page, 'Apri Parigi').click();
+    const savedBefore = await repositoryState(page, true);
+    async function openColor() {
+      await button(page, 'Menu di Parigi').click();
+      await link(page, 'Colore del viaggio').click();
+      await heading(page, 'Modifica viaggio');
+    }
+    const selector = page.getByRole('group', { name: 'Colore del viaggio' });
+    const preview = page.locator('.trip-color-preview');
+    const hero = page.locator('.summary .trip-hero');
+    await openColor();
+    assert.equal(await selector.getByRole('radio').count(), 10);
+    assert.equal(await selector.getByRole('radio', { name: 'Terracotta', exact: true }).isChecked(), true);
+    for (const [key, [label]] of Object.entries(tripPalette)) {
+      await byText(selector, label).click();
+      assert.equal(await selector.getByRole('radio', { name: label, exact: true }).isChecked(), true);
+      assert.ok((await preview.getAttribute('class')).split(' ').includes(key));
+      const lightest = await preview.evaluate(node => {
+        const style = getComputedStyle(node);
+        const parse = color => color.trim().slice(1).match(/../g).map(channel => parseInt(channel, 16));
+        const deep = parse(style.getPropertyValue('--deep'));
+        const accent = parse(style.getPropertyValue('--accent'));
+        return deep.map((value, i) => value + (accent[i] - value) * (100 / 145));
+      });
+      assert.ok(contrast(lightest, [255, 250, 242]) >= 4.5, 'Contrasto della testata ' + label);
+    }
+    await button(page, 'Annulla').click();
+    await hero.waitFor();
+    assert.match(await hero.getAttribute('class'), /terracotta/);
+    await openColor();
+    await byText(selector, 'Bordeaux').click();
+    await preview.locator('.cover-image[src]').waitFor();
+    assert.match(await preview.getAttribute('class'), /bordeaux with-cover/);
+    await noOverflow(page);
+    await button(page, 'Salva modifiche').click();
+    await hero.waitFor();
+    assert.match(await hero.getAttribute('class'), /bordeaux with-cover/);
+    await page.reload();
+    await hero.locator('.cover-image[src]').waitFor();
+    assert.match(await hero.getAttribute('class'), /bordeaux with-cover/);
+    const savedAfter = await repositoryState(page, true);
+    assert.deepEqual(savedAfter.blobs, savedBefore.blobs);
+    assert.deepEqual(savedAfter.covers, savedBefore.covers);
+    assert.deepEqual(savedAfter.trips.filter(row => row.id !== original.id), savedBefore.trips.filter(row => row.id !== original.id));
+    await button(page, 'Indietro a I miei viaggi').click();
+    const parisCard = (await link(page, 'Apri Parigi').locator('..').getAttribute('class')).split(' ');
+    assert.ok(parisCard.includes('bordeaux') && parisCard.includes('with-cover'));
+    assert.match(await link(page, 'Apri Giappone').locator('..').getAttribute('class'), /blu_notte/);
+    await link(page, 'Apri Giappone').click();
+    await button(page, 'Menu di Giappone').click();
+    await link(page, 'Colore del viaggio').click();
+    await byText(selector, 'Verde petrolio').click();
+    await screenshot(page, '11-colore-viaggio-mobile.png');
+    await button(page, 'Annulla').click();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Edge · Aggiornamento reale da 1.0.1, confronto integrale di IndexedDB e asset ufficiali offline', { timeout: 75_000 }, async () => {
+  const root = new URL('../', import.meta.url);
+  const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
+  const baseline = '586f2260e954bf9971cdae4291c4f79ea73b268a';
+  const archive = unzipSync(execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'archive', '--format=zip', baseline,
+    'src', 'assets', 'vendor', 'index.html', 'manifest.webmanifest', 'sw.js', 'sw-assets.js'], { cwd: gitRoot, maxBuffer: 20 * 1024 * 1024 }));
+  let latest = false;
+  const release = await serve({ readAsset: async path => latest ? readFile(new URL(path, root)) : Buffer.from(archive[path]) });
+  const { context, page, errors } = await setup(390);
+  try {
+    await page.goto(release.url);
+    await heading(page, 'I miei viaggi');
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    const versionShown = () => page.evaluate(async () => (await import('./src/preferences.js')).version);
+    assert.equal(await versionShown(), '1.0.1');
+    const cover = new Blob([archive['assets/icon-192.png']], { type: 'image/png' });
+    const example = demo(today(), cover);
+    example.records.suggestions.push(record({ name: 'Musei', key: 'musei', color: 'terra', icon: 'book', hidden: false }));
+    await seed(page, example);
+    await page.evaluate(async () => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const { setPreference } = await import('./src/preferences.js');
+      const archive = await openDatabase();
+      try { await createRepository(archive).createTrip({ name: 'Rotazione colori e archivio di prova' }); }
+      finally { archive.close(); }
+      setPreference('currency', 'CHF');
+    });
+    const settingsState = () => page.evaluate(async () => {
+      const { openDatabase } = await import('./src/db.js');
+      const { defaultCurrency } = await import('./src/preferences.js');
+      const archive = await openDatabase();
+      try {
+        const rotation = await new Promise((resolve, reject) => {
+          const request = archive.transaction('meta').objectStore('meta').get('rotation');
+          request.onsuccess = () => resolve(request.result?.value);
+          request.onerror = () => reject(request.error);
+        });
+        return { rotation, currency: defaultCurrency(), schema: archive.version };
+      } finally { archive.close(); }
+    });
+    const before = await repositoryState(page, true);
+    const beforeSettings = await settingsState();
+    assert.ok(beforeSettings.rotation > 0);
+    assert.ok(Object.values(before).every(rows => rows.length > 0));
+    const manifestBefore = await page.evaluate(async () => (await fetch('./manifest.webmanifest')).json());
+    latest = true;
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    await button(page, 'Aggiorna').waitFor(waitOptions);
+    await Promise.all([page.waitForEvent('load', { timeout: 20_000 }), button(page, 'Aggiorna').click()]);
+    await heading(page, 'I miei viaggi');
+    assert.equal(await versionShown(), '1.0.2');
+    await context.setOffline(true);
+    await page.reload();
+    await heading(page, 'I miei viaggi');
+    assert.deepEqual(await repositoryState(page, true), before);
+    assert.deepEqual(await settingsState(), beforeSettings);
+    const offline = await page.evaluate(async () => {
+      const manifest = await (await fetch('./manifest.webmanifest')).json();
+      const href = rel => document.querySelector('link[rel="' + rel + '"]').getAttribute('href');
+      const paths = [href('icon'), href('apple-touch-icon'), ...manifest.icons.map(icon => icon.src)];
+      const images = await Promise.all(paths.map(async path => {
+        const response = await fetch(path);
+        const bitmap = await createImageBitmap(await response.blob());
+        const width = bitmap.width;
+        bitmap.close();
+        return [response.ok, width];
+      }));
+      const brand = document.querySelector('.brand-mark');
+      await brand.decode();
+      return { manifest, images, brandWidth: brand.naturalWidth, scope: (await navigator.serviceWorker.ready).scope };
+    });
+    for (const key of ['id', 'name', 'short_name', 'start_url', 'scope']) assert.equal(offline.manifest[key], manifestBefore[key]);
+    assert.equal(offline.scope, release.url);
+    assert.deepEqual(offline.images, [[true, 32], [true, 180], [true, 192], [true, 512], [true, 192], [true, 512]]);
+    assert.equal(offline.brandWidth, 512);
+    await link(page, 'Apri Giappone').click();
+    await link(main(page), 'Note').click();
+    await byText(page, example.records.notes[0].text).waitFor();
+    await page.getByRole('textbox', { name: 'Testo della nota' }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); await release.close(); }
 });
