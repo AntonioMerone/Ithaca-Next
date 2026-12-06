@@ -1,0 +1,13 @@
+node_modules/
+.npm-cache/
+playwright-report/
+test-results/
+*.tgz
+/dist/
+*.zip
+*.rar
+*.7z
+*.tmp
+ithaca-backup*.json
+ithaca-demo-backup*.json
+ithaca-prima-del-ripristino*.json

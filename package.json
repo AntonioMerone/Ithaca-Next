@@ -1,0 +1,17 @@
+{
+  "name": "ithaca-next",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node tests/server.mjs",
+    "precache": "node tests/precache.mjs",
+    "release:static": "npm run precache && node tests/release-static.mjs",
+    "test": "node --test --test-isolation=none tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "test:static": "node tests/static-https.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.59.1"
+  }
+}

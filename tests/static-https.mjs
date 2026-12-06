@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, X509Certificate } from 'node:crypto';
+import { mkdtemp, readFile, unlink, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { serve } from './server.mjs';
+import { stageStatic } from './release-static.mjs';
+
+const scratch = await mkdtemp(join(tmpdir(), 'ithaca-next-https-'));
+const keyPath = join(scratch, 'key.pem');
+const certPath = join(scratch, 'cert.pem');
+let server;
+let browser;
+try {
+  const openssl = process.env.ITHACA_OPENSSL || 'openssl';
+  execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyPath, '-out', certPath], { stdio: 'pipe' });
+  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+  const pin = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  const { directory, count } = await stageStatic();
+  server = await serve({ directory, tls: { key, cert } });
+  browser = await chromium.launch({ channel: process.env.ITHACA_BROWSER_CHANNEL || 'msedge',
+    args: ['--ignore-certificate-errors-spki-list=' + pin] });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto(server.url);
+  await page.getByRole('heading', { name: 'I miei viaggi', exact: true }).waitFor();
+  await page.waitForFunction(() => Boolean(isSecureContext && navigator.serviceWorker.controller), null, { timeout: 15_000 });
+  const checks = await page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    const { version } = await import('./src/preferences.js');
+    const paths = ['manifest.webmanifest', 'vendor/noble-hashes-2.2.0/sha2.js', 'Ithaca-Next.rar', 'node_modules/playwright-core/package.json',
+      'tests/browser.mjs', 'ithaca-backup-personale.json', '.git/config', 'vendor/temporaneo.tmp'];
+    const statuses = await Promise.all(paths.map(async path => {
+      const response = await fetch(path);
+      return [response.status, response.headers.get('content-type')];
+    }));
+    return { scope: reg.scope, statuses, version };
+  });
+  assert.equal(checks.scope, server.url);
+  const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(checks.version, version);
+  assert.deepEqual(checks.statuses.map(([status]) => status), [200, 200, 404, 404, 404, 404, 404, 404]);
+  assert.match(checks.statuses[0][1], /^application\/manifest\+json/);
+  assert.match(checks.statuses[1][1], /^text\/javascript/);
+  await context.setOffline(true);
+  await page.reload();
+  await page.getByRole('heading', { name: 'I miei viaggi', exact: true }).waitFor();
+  await page.getByRole('link', { name: 'Importa un backup', exact: true }).click();
+  await page.getByRole('heading', { name: 'Backup e ripristino', exact: true }).waitFor();
+  console.log('Distribuzione HTTPS locale verificata (' + count + ' file): scope PWA, asset, esclusioni e avvio offline.');
+} finally {
+  await browser?.close();
+  await server?.close();
+  for (const path of [keyPath, certPath]) await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  await rmdir(scratch);
+}

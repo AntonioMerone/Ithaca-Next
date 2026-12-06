@@ -1,0 +1,84 @@
+# Report di consegna Ithaca Next 1.0.1
+
+## Intervento di archiviazione e backup
+
+- I documenti continuano a essere salvati come Blob originali in IndexedDB. I 50 MB per allegato sono stati rimossi. La capacità effettiva dipende dalla quota del browser e dal dispositivo. L’app controlla lo spazio stimato, intercetta gli errori di quota e memoria e conserva scritture e rimozioni transazionali.
+- Il tetto di 250 MB per lo ZIP è stato rimosso. La scrittura conserva fflate e il formato v1 per lo ZIP singolo. CRC e SHA-256 vengono calcolati a blocchi da 256 KiB. I dati dei documenti nel file ZIP sono composti da Blob originali o loro porzioni.
+- Il backup v2 in più parti separa un indice e parti di contenuto da un massimo di 64 MiB di dati ciascuna. Può suddividere anche un singolo allegato. Il ripristino ricompone i documenti per intero e verifica appartenenza, completezza, dimensioni e impronte di tutte le parti prima di scrivere.
+- Il backup pronto può essere scaricato o condiviso tramite Web Share quando il browser accetta il file ZIP. La prova automatica verifica l’invocazione da un gesto dell’utente e l’alternativa disponibile dopo l’annullamento. [Web Share API, MDN](https://developer.mozilla.org/en-US/docs/Web/API/Web_Share_API)
+- I PDF vengono letti a intervalli dal Blob locale. Il visualizzatore conserva l’esportazione dell’originale anche quando l’anteprima non è disponibile. [PDFDataRangeTransport, PDF.js](https://mozilla.github.io/pdf.js/api/draft/module-pdfjsLib-PDFDataRangeTransport.html)
+
+## Funzionalità implementate
+
+| Area | Risultato |
+|---|---|
+| I miei viaggi | Evidenza distinta del viaggio in corso e della prossima partenza, conto alla rovescia nelle card future, archivio dei passati e date indipendentemente facoltative |
+| Riepilogo | Trasporti principali per tratta, soggiorni, accesso diretto agli allegati, liste compatte espandibili e griglia di quattro sezioni |
+| Note e informazioni | Categorie per viaggio, suggerimenti, inserimento rapido, riordino, editor unico con tre profili, appunti convertibili e checklist aggregata |
+| Itinerario | Date derivate, panoramica, località e appunti del giorno, eventi di trasporto e soggiorno, assegnazione delle attività, Da programmare, Fuori periodo e giornate storiche relative |
+| Spese | Totali per valuta, importi in unità minime, residui noti, pagamenti da indicare, filtri per stato e dettaglio modificabile |
+| Documenti | File multipli, relazione canonica, ricerca, filtri, rinomina, cambio associazione, esportazione e anteprima locale; condivisione nativa quando disponibile |
+| Ricerca e impostazioni | Ricerca nel viaggio, valuta predefinita, suggerimenti per le categorie, stima dello spazio, persistenza e installazione |
+| Backup e PWA | ZIP completo o singolo, verifiche d’integrità, ripristino atomico, importazione JSON storica, cache offline e aggiornamento controllato |
+
+Il progetto è indipendente dalla vecchia Ithaca. I backup storici sono stati letti per verificare la conversione. Le fixture sintetiche si trovano nei test e l’app parte con un archivio vuoto. Il progetto è stato consegnato nel workspace senza operazioni di pubblicazione, commit o push.
+
+## Decisioni di implementazione
+
+- Il master prompt prevale sulle precedenti decisioni del Word. Il ritorno può esistere da solo, i ruoli delle tratte sono espliciti, il Riepilogo usa solo la griglia delle sezioni e le voci datate fuori viaggio restano raggiungibili in **Fuori periodo**.
+- Una partenza resta senza evidenza di «Prossima partenza» quando i fusi, gli orari o le date mancanti non permettono di ordinare le tratte con certezza. Le card del viaggio con sola partenza futura mostrano il conto alla rovescia. Lo stato «in corso» usa entrambi gli estremi del periodo.
+- L’itinerario mostra una finestra di giornate nel selettore, con ingresso a qualsiasi data tramite il campo data. La panoramica pagina gli intervalli lunghi. Lo spostamento tra giornate conserva la durata degli intervalli.
+- Il visualizzatore PDF usa PDF.js locale con rendering su canvas, accesso esplicito alla provenienza e download dell’originale. Le immagini HEIC/HEIF dipendono dai codec del browser. [PDF.js, compatibilità dei browser](https://github.com/mozilla/pdf.js/wiki/Frequently-Asked-Questions)
+- Il backup ZIP usa fflate per la scrittura e noble-hashes per mantenere l’impronta SHA-256 compatibile con i backup esistenti senza leggere per intero gli allegati. [fflate](https://github.com/101arrowz/fflate) · [noble-hashes](https://github.com/paulmillr/noble-hashes)
+- Le categorie e le informazioni si riordinano con **Sposta su** e **Sposta giù**. I suggerimenti gestiti nelle impostazioni modificano le proposte future.
+
+## Compatibilità storica
+
+L’adattatore supporta i backup JSON Ithaca **1, 3 e 4**. Il collaudo della versione 1.0.0 aveva verificato dieci file storici disponibili. La suite di regressione di questo intervento ha usato esclusivamente fixture sintetiche, compreso uno ZIP v1 con impronte SHA-256 generate tramite Web Crypto.
+
+I gruppi diventano categorie del viaggio. L’adattatore preserva i profili, le tratte, le informazioni economiche, le checklist, gli appunti, le fotografie incorporate decodificabili e i metadati delle giornate relative. Gli elementi senza una conversione diretta restano consultabili nei **Dati originali di Ithaca**. Il report mostrato prima dell’importazione segnala anomalie e può essere salvato come file di testo. Per verificare una versione storica diversa occorre un suo backup rappresentativo.
+
+## Test automatici di dominio
+
+**9 superati, 0 falliti** con Node.js 24.11.1. La suite copre date, costi, ricerca, integrità dei riferimenti, migrazione JSON, round trip ZIP con un PDF da 10 MB, compatibilità v1 e ricomposizione v2 byte per byte. Verifica anche il rifiuto di archivi alterati, percorsi estranei e parti mancanti, duplicate o appartenenti a un altro insieme.
+
+## Collaudo browser
+
+Microsoft Edge 158.0.4370.61 su Windows. **13 superati, 0 falliti** nella suite di regressione.
+
+| Controllo | Esito |
+|---|---|
+| 320, 375, 390, 430, 768 e 1280 px | Sei prove superate. Creazione con solo ritorno, inserimento rapido consecutivo, nomi lunghi, ricerca, ritorno esplicito, cronologia del browser e controllo dell’overflow |
+| Proiezioni e offline | Riepilogo, spese per valuta, itinerario, documenti, caricamento multiplo offline, anteprima PDF con cambio pagina, download con confronto SHA-256, rinomina e reimportazione ZIP senza sovrascrittura |
+| Note e integrità | Categorie indipendenti, checklist, conversione di un appunto, spostamento in Generale, cancellazioni correlate di informazioni e viaggi |
+| IndexedDB | Migrazione da schema 1 a 2. Quota stimata insufficiente, `QuotaExceededError` e `RangeError` di memoria iniettati durante la seconda scrittura binaria. Rollback verificato sull’IndexedDB reale |
+| Documenti e ZIP grandi | PDF multipagina sintetico da circa 260 MiB. Caricamento, anteprima, eliminazione con scomparsa del Blob e azzeramento del conteggio documentale, backup ZIP oltre 250 MB e ritorno al file originale con la stessa SHA-256, tutto offline |
+| Esportazione alternativa e condivisione | Errore di memoria iniettato durante la composizione dello ZIP, ripiego in più parti, rifiuto del ripristino incompleto, ripristino completo con impronta intatta e chiamata a Web Share simulata da un gesto attivo |
+| Editor e pagamenti | Trasporto con due tratte e un costo, modifica del pagamento, validazione inline delle date e compressione della copertina |
+| Aggiornamento | Requisiti di installabilità accettati da Edge in un profilo temporaneo, avviso di nuova versione, aggiornamento sospeso durante la modifica, riapertura offline con i dati salvati |
+
+Il primo PDF grande di prova conteneva un lungo spazio di riempimento dopo l’ultimo oggetto della pagina. PDF.js lo percorreva durante l’anteprima. La fixture definitiva colloca il riempimento in uno stream PDF dichiarato e verifica entrambe le pagine. Lo spazio fisico recuperato e la pressione effettiva di memoria dipendono dal browser. Le prove misurano il rilascio del Blob da IndexedDB e simulano gli errori.
+
+## Distribuzione statica HTTPS
+
+La cartella `dist/ithaca-next/` contiene 239 file pubblici e licenze. La prova con HTTPS locale e certificato temporaneo ha verificato scope del service worker, tipi dei file, avvio offline e risposte 404 per archivio RAR, backup JSON, temporanei, test, configurazione Git e `node_modules`. Le istruzioni esatte per preparare, committare, inviare e pubblicare i file sono nel [README](README.md). Il workspace non aveva un remoto Git configurato durante la verifica.
+
+## Screenshot
+
+[Stato vuoto](screenshots/00-stato-vuoto-mobile.png) · [Homepage desktop](screenshots/01-homepage-desktop.png) · [Riepilogo](screenshots/02-riepilogo-mobile.png) · [Note](screenshots/03-note-mobile.png) · [Itinerario](screenshots/04-itinerario-mobile.png) · [Spese](screenshots/05-spese-mobile.png) · [Documenti](screenshots/06-documenti-mobile.png) · [Visualizzatore PDF](screenshots/07-visualizzatore-pdf-mobile.png) · [Backup](screenshots/08-backup-mobile.png)
+
+## Verifiche ancora necessarie
+
+Il formato ZIP classico singolo ha una capacità di circa 4 GiB e Ithaca applica un massimo di 10.000 voci per ZIP. La modalità in parti gestisce questi casi entro il limite di 10.000 parti. Restano inoltre i limiti di 30 MB per i metadati JSON e 5 MB per le copertine. L’importazione ammette fino a 64 MiB di espansione per ZIP ricompressi esternamente. Gli ZIP esportati da Ithaca conservano i documenti senza ricomprimerli.
+
+Su iPhone fisico restano da verificare installazione standalone, anteprima di PDF grandi e complessi e HEIC, condivisione verso File, selezione di più parti nel selettore di File, VoiceOver e comportamento con quota o memoria effettivamente esaurite. La prova Edge verifica la preparazione e il passaggio del file all’API simulata. Salvataggio nativo, spazio effettivo e dimensioni condivisibili dipendono dal dispositivo.
+
+## Procedura su iPhone fisico
+
+1. Rendi disponibile la cartella statica su un indirizzo **HTTPS di collaudo** raggiungibile dall’iPhone, sotto una sottocartella dedicata. L’indirizzo loopback del PC appartiene al PC.
+2. Apri Ithaca in Safari con connessione. Da **Condividi** scegli **Aggiungi alla schermata Home**, attiva **Apri come app web** e avvia l’app dall’icona. [Manuale Apple per iPhone](https://support.apple.com/it-it/guide/iphone/iphea86e5236/ios)
+3. Crea un viaggio di prova e carica documenti sintetici, compresi un PDF multipagina superiore a 50 MB, un PDF scansionato, un JPEG e un HEIC. Apri i PDF dall’archivio e da una graffetta del Riepilogo. Verifica cambio pagina, ritorno esplicito, esportazione in File e condivisione quando disponibile.
+4. Attiva la modalità aereo, chiudi l’app e riaprila dalla Home. Controlla che l’archivio e i PDF siano accessibili. Salva un’informazione e un file, chiudi e riapri, quindi controlla che siano ancora presenti.
+5. Se lo spazio lo consente, prepara uno ZIP superiore a 250 MB. Tocca **Condividi → Salva su File** e prova anche **Scarica ZIP**. Ripeti con il backup in parti. Salva l’indice e ogni parte, poi selezionali insieme in **Verifica e importa**. Controlla la seconda copia del viaggio e confronta l’impronta SHA-256 di un originale e della copia esportata.
+6. Su una build successiva nello stesso ambiente, prepara un aggiornamento mentre è aperto un editor con modifiche. Verifica che il comando di aggiornamento resti disabilitato fino al salvataggio o alla chiusura dell’editor. Dopo l’aggiornamento riapri l’app in modalità aereo.
+7. Prova navigazione da tastiera o VoiceOver, testo ingrandito, tastiera aperta, orientamento orizzontale e safe area. Registra modello, versione iOS e l’esito di ogni passaggio.
