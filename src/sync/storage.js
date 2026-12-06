@@ -1,0 +1,301 @@
+import { newId, requireValue, stamp, validateGraph } from '../model.js';
+import { assetStores, equal, makeOperation, projectTrip, rowKey, sharedStores, validateOperation } from './operations.js';
+
+export const syncStores = ['syncState', 'syncLog', 'syncQueue', 'syncLinks', 'syncAssets', 'syncMedia', 'syncConflicts', 'syncRevisions'];
+const tripOf = (store, row) => store === 'trips' ? row.id : row.tripId;
+const forTrip = async (t, store, id) => store === 'trips' ? [await t.get(store, id)].filter(Boolean) : t.by(store, 'tripId', id);
+const fields = row => {
+  if (!row) return row;
+  const { revision, updatedAt, ...content } = row;
+  return content;
+};
+
+export function createSyncStorage(transact, stores, changed) {
+  const read = (names, fn) => transact(names, 'readonly', fn);
+  const write = fn => transact(stores, 'readwrite', fn);
+  const state = t => t.get('syncState', 'binding');
+  const history = (t, tripId) => t.by('syncLog', 'tripId', tripId);
+  const uploadMark = (id, assetId) => id + '/' + assetId;
+
+  async function materialize(t, tripId, operations) {
+    const projection = projectTrip(operations);
+    const { data, states, assets, conflicts } = projection;
+    const incomplete = (!data.trips.length || !data.categories.some(row => row.isGeneral)) &&
+      (data.trips.length || sharedStores.slice(1).some(name => data[name].length));
+    if (projection.waiting || incomplete) await t.put('syncState', { id: 'waiting/' + tripId, value: projection.waiting || 1 });
+    else await t.remove('syncState', 'waiting/' + tripId);
+    if (incomplete) return;
+    validateGraph(data);
+    const assetIds = [...data.files, ...data.covers].map(row => row.id);
+    requireValue(new Set(assetIds).size === assetIds.length, 'Identificativo duplicato tra i documenti e la copertina.');
+    for (const name of sharedStores) {
+      const current = new Map((await forTrip(t, name, tripId)).map(row => [row.id, row]));
+      const keep = new Set(data[name].map(row => row.id));
+      for (const row of current.values()) {
+        if (keep.has(row.id)) continue;
+        await t.remove(name, row.id);
+        const key = rowKey(name, row.id);
+        if (assetStores.includes(name) && !states.get(key)?.row) {
+          await t.remove('blobs', row.id);
+          await t.remove('syncAssets', row.id);
+        }
+      }
+      for (const row of data[name]) {
+        const key = rowKey(name, row.id);
+        const old = current.get(row.id);
+        const last = await t.get('syncRevisions', key);
+        if (!old && await t.get(name, row.id)) throw new Error('Un identificativo è già presente in un altro viaggio.');
+        if (assetStores.includes(name) && await t.get(name === 'files' ? 'covers' : 'files', row.id)) {
+          throw new Error('Un identificativo è già usato per un altro contenuto binario.');
+        }
+        let revision = old?.revision ?? row.revision ?? 0;
+        if (!old || !equal(fields(old), fields(row)) || old.updatedAt !== row.updatedAt && !equal(last?.heads, states.get(key)?.heads)) {
+          if (old || last) revision = Math.max(old?.revision ?? 0, last?.revision ?? 0) + 1;
+          await t.put(name, { ...row, revision });
+        }
+        const heads = states.get(key)?.heads ?? [];
+        const savedRevision = key + '/' + revision;
+        if (!await t.get('syncRevisions', savedRevision)) await t.put('syncRevisions', { id: savedRevision, heads });
+        await t.put('syncRevisions', { id: key, revision, heads });
+        if (assetStores.includes(name) && assets.has(row.id)) {
+          const asset = assets.get(row.id);
+          const previous = await t.get('syncAssets', row.id);
+          const localSha = previous?.localSha;
+          if (localSha && localSha !== asset.sha) await t.remove('blobs', row.id);
+          await t.put('syncAssets', { ...asset, id: row.id, tripId, store: name,
+            localSha: localSha === asset.sha ? localSha : undefined, localOnly: previous?.sha === asset.sha && previous.localOnly });
+        }
+      }
+    }
+    for (const previous of await t.by('syncConflicts', 'tripId', tripId)) await t.remove('syncConflicts', previous.id);
+    for (const [index, conflict] of conflicts.entries()) {
+      await t.put('syncConflicts', { ...conflict, id: tripId + '/' + index, tripId });
+    }
+  }
+
+  async function append(t, binding, tripId, events, savedRows = [], apply = true) {
+    if (!events.length) return;
+    const operations = await history(t, tripId);
+    const heads = projectTrip(operations).states;
+    const op = validateOperation(makeOperation(binding.device, tripId, events.map(event => ({
+      ...event, parents: event.parents ?? heads.get(rowKey(event.store, event.id))?.heads ?? []
+    }))));
+    const sequence = ((await t.get('syncState', 'sequence'))?.value ?? 0) + 1;
+    await t.put('syncState', { id: 'sequence', value: sequence });
+    for (const event of op.events) {
+      if (!event.after || !assetStores.includes(event.store)) continue;
+      const asset = await t.get('syncAssets', event.id);
+      if (asset && !event.asset) event.asset = { remoteId: asset.remoteId, sha: asset.sha, size: asset.size, mime: asset.mime };
+      const media = event.asset || event.before ? null : await t.get('blobs', event.id);
+      if (media) await t.put('syncMedia', { id: uploadMark(op.id, event.id), blob: media.blob });
+    }
+    await t.add('syncLog', op);
+    await t.add('syncQueue', { id: op.id, tripId, sequence });
+    for (const row of savedRows) {
+      const event = op.events.find(event => event.id === row.id);
+      if (event) await t.put('syncRevisions', { id: rowKey(event.store, row.id) + '/' + (row.revision ?? 0), heads: [op.id] });
+    }
+    if (apply) await materialize(t, tripId, [...operations, op]);
+  }
+
+  async function stageTrip(t, binding, tripId) {
+    const encoder = new TextEncoder();
+    let events = [];
+    let size = 0;
+    for (const store of sharedStores) {
+      for (const row of await forTrip(t, store, tripId)) {
+        const event = { store, id: row.id, before: null, after: row };
+        const bytes = encoder.encode(JSON.stringify(event)).length;
+        if (events.length && (size + bytes > 8 * 1024 * 1024 || events.length >= 2000)) {
+          await append(t, binding, tripId, events, [], false);
+          events = [];
+          size = 0;
+        }
+        size += bytes;
+        events.push(event);
+      }
+    }
+    await append(t, binding, tripId, events);
+  }
+
+  return {
+    capture(t, binding) {
+      const staged = new Map();
+      async function note(store, id, after) {
+        if (!sharedStores.includes(store)) return;
+        const key = rowKey(store, id);
+        const prior = staged.get(key);
+        const before = prior ? prior.before : await t.get(store, id) ?? null;
+        staged.set(key, { store, id, before, after });
+      }
+      return {
+        transaction: {
+          ...t,
+          async add(store, row) { await note(store, row.id, row); return t.add(store, row); },
+          async put(store, row) { await note(store, row.id, row); return t.put(store, row); },
+          async remove(store, id) { await note(store, id, null); return t.remove(store, id); },
+          async saveDraft(store, base, row) {
+            const key = rowKey(store, row.id);
+            const previous = await t.get('syncRevisions', key + '/' + (base.revision ?? 0));
+            requireValue(previous, 'La revisione della bozza non è più disponibile. La bozza resta aperta.');
+            const after = stamp(row);
+            staged.set(key, { store, id: row.id, before: base, after, parents: previous.heads });
+            return after;
+          }
+        },
+        async commit(importing) {
+          const groups = new Map();
+          const pending = new Set((await t.get('syncState', 'imports'))?.value ?? []);
+          for (const event of staged.values()) {
+            if (!event.before && !event.after || equal(fields(event.before), fields(event.after))) continue;
+            const tripId = tripOf(event.store, event.after ?? event.before);
+            if (importing) { pending.add(tripId); continue; }
+            if (pending.has(tripId)) {
+              if (event.store === 'trips' && !event.after) pending.delete(tripId);
+              continue;
+            }
+            if (!groups.has(tripId)) groups.set(tripId, []);
+            groups.get(tripId).push(event);
+          }
+          await t.put('syncState', { id: 'imports', value: [...pending] });
+          for (const [tripId, events] of groups) {
+            const saved = events.filter(event => !event.parents && event.after).map(event => event.after);
+            await append(t, binding, tripId, events, saved);
+          }
+        }
+      };
+    },
+    binding: () => read(['syncState'], state),
+    async bind(value) {
+      await write(async t => {
+        requireValue(!await state(t), 'Questo archivio è già associato a Google Drive.');
+        const binding = { id: 'binding', device: newId(), enabled: true, automatic: true, downloads: true, ...value };
+        await t.add('syncState', binding);
+        for (const row of await t.all('trips')) await stageTrip(t, binding, row.id);
+      });
+      changed();
+    },
+    update: value => write(async t => {
+      const binding = await state(t);
+      if (binding) await t.put('syncState', { ...binding, ...value });
+    }),
+    async stats() {
+      return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'trips', 'files', 'covers', 'blobs'], async t => {
+        const binding = await state(t);
+        if (!binding) return { binding, queue: [], conflicts: [], missing: [], trips: [], imports: [], waiting: 0 };
+        const [queue, conflicts, assets, trips, imports, states] = await Promise.all([
+          t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState')
+        ]);
+        const missing = [];
+        for (const asset of assets) if (await t.get(asset.store, asset.id) && !await t.get('blobs', asset.id)) missing.push(asset.id);
+        const waiting = states.filter(row => row.id.startsWith('waiting/')).reduce((sum, row) => sum + row.value, 0);
+        return { binding, queue, conflicts, missing, trips, imports: imports?.value ?? [], waiting };
+      });
+    },
+    async acceptImports() {
+      await write(async t => {
+        const binding = await state(t);
+        requireValue(binding, 'Collega prima l’archivio a Google Drive.');
+        for (const id of (await t.get('syncState', 'imports'))?.value ?? []) await stageTrip(t, binding, id);
+        await t.remove('syncState', 'imports');
+      });
+      changed();
+    },
+    async lease(owner) {
+      return write(async t => {
+        const lease = await t.get('syncState', 'lease');
+        if (lease && lease.owner !== owner && lease.until > Date.now()) return false;
+        await t.put('syncState', { id: 'lease', owner, until: Date.now() + 120_000 });
+        return true;
+      });
+    },
+    release: owner => write(async t => {
+      if ((await t.get('syncState', 'lease'))?.owner === owner) await t.remove('syncState', 'lease');
+    }),
+    trip: id => read(['trips'], t => t.get('trips', id)),
+    lastTripName: id => read(['syncLog'], async t => projectTrip(await history(t, id)).states.get(rowKey('trips', id))?.original?.name),
+    operation: id => read(['syncLog'], t => t.get('syncLog', id)),
+    queued: () => read(['syncQueue'], async t => (await t.all('syncQueue')).sort((a, b) => a.sequence - b.sequence)),
+    link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
+    saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
+    async receive(op, queueAck = false) {
+      validateOperation(op, { remote: true });
+      const applied = await write(async t => {
+        const old = await t.get('syncLog', op.id);
+        if (old && !queueAck) return false;
+        if (queueAck) {
+          requireValue(old, 'Operazione locale in attesa non trovata.');
+          for (const event of op.events) {
+            const key = uploadMark(op.id, event.id);
+            if (event.asset && await t.get('syncMedia', key) && await t.get('blobs', event.id)) {
+              const known = await t.get('syncAssets', event.id);
+              await t.put('syncAssets', { ...event.asset, ...known, id: event.id, tripId: op.tripId, store: event.store, localSha: event.asset.sha });
+            }
+            await t.remove('syncMedia', key);
+          }
+          await t.remove('syncQueue', op.id);
+        }
+        await t.put('syncLog', op);
+        await materialize(t, op.tripId, await history(t, op.tripId));
+        return true;
+      });
+      if (applied) changed();
+      return applied;
+    },
+    asset: id => read(['syncAssets'], t => t.get('syncAssets', id)),
+    media: (opId, id) => read(['syncMedia', 'blobs'], async t => (await t.get('syncMedia', uploadMark(opId, id)) ?? await t.get('blobs', id))?.blob),
+    async saveDownload(id, asset, blob) {
+      await write(async t => {
+        const current = await t.get('syncAssets', id);
+        requireValue(current?.remoteId === asset.remoteId && current?.sha === asset.sha && await t.get(asset.store, id), 'Il documento è cambiato durante il download.');
+        await t.put('blobs', { id, blob });
+        await t.put('syncAssets', { ...current, localSha: asset.sha, localOnly: false });
+      });
+      changed();
+    },
+    async evict(id) {
+      await write(async t => {
+        const asset = await t.get('syncAssets', id);
+        requireValue(asset, 'La copia su Drive non è ancora confermata.');
+        const pending = await t.by('syncQueue', 'tripId', asset.tripId);
+        for (const entry of pending) {
+          const op = await t.get('syncLog', entry.id);
+          requireValue(!op.events.some(event => event.id === id), 'Attendi la sincronizzazione del documento.');
+        }
+        await t.remove('blobs', id);
+        await t.put('syncAssets', { ...asset, localSha: undefined, localOnly: true });
+      });
+      changed();
+    },
+    async resolve(conflict, variant) {
+      await write(async t => {
+        const binding = await state(t);
+        requireValue(binding && equal(await t.get('syncConflicts', conflict.id), conflict), 'Il conflitto è cambiato. Aprilo di nuovo.');
+        const [store, id] = conflict.key.split('/');
+        const projected = projectTrip(await history(t, conflict.tripId));
+        const variantValue = conflict.variants[variant]?.value;
+        const before = await t.get(store, id) ?? projected.states.get(conflict.key)?.original;
+        const events = [];
+        if (['$cover', '$day'].includes(conflict.field)) {
+          for (const { value } of conflict.variants) if (value.id !== variantValue.id) {
+            events.push({ store, id: value.id, before: value, after: null });
+          }
+        } else if (conflict.field === '$asset') {
+          events.push({ store, id, before, after: stamp(before), resolve: [conflict.field], asset: variantValue });
+        } else if (conflict.field === '$record' && variantValue === null) {
+          events.push({ store, id, before, after: null });
+          const cascade = store === 'trips' ? sharedStores.slice(1) : store === 'items' ? ['files'] : [];
+          for (const name of cascade) {
+            for (const row of projected.data[name]) if (store === 'trips' || row.itemId === id) events.push({ store: name, id: row.id, before: row, after: null });
+          }
+        } else {
+          const after = conflict.field === '$record' ? stamp({ ...variantValue }) : stamp({ ...before, [conflict.field]: variantValue });
+          if (variantValue === undefined) delete after[conflict.field];
+          events.push({ store, id, before, after, resolve: [conflict.field] });
+        }
+        await append(t, binding, conflict.tripId, events);
+      });
+      changed();
+    }
+  };
+}

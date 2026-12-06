@@ -1,4 +1,41 @@
-# Report di consegna Ithaca Next 1.0.2
+# Report di consegna Ithaca Next 2.0.0 — Google Drive Sync
+
+## Sincronizzazione e archivio locale
+
+- **Local-first.** IndexedDB `ithaca-next` passa dallo schema 2 al 3 aggiungendo store per associazione, journal, coda, revisioni, conflitti, metadati remoti e trasferimenti. I salvataggi condivisi e le rispettive operazioni sono atomici. L’app resta utilizzabile offline e senza associazione Drive. Manifest, scope relativo, preferenze locali e record esistenti sono riutilizzati.
+- **OAuth e Drive.** Google Identity Services richiede `drive.file`. L’identità restituita da Drive è associata alla radice scelta. L’access token rimane nella pagina e viene scartato alla disconnessione o alla scadenza. La prova tecnica consente a due sessioni di verificare JSON e documento in una cartella sintetica separata.
+- **Protocollo 1.** Risorse marcate con `appProperties` per archivio, tipo, viaggio, identificativo logico e, per i Blob, impronta SHA-256. `_sync/<id-operazione>.json` contiene dispositivo, timestamp e mutazioni con revisione causale di base. Le operazioni sono immutabili, deduplicate per ID e caricate con ID Drive pregenerato. La lettura iniziale ottiene il cursore prima dell’elenco e applica le pagine Changes prima di avanzare il cursore. La risoluzione esplicita produce una nuova revisione. Lo stesso registro contiene le eliminazioni.
+- **Documenti e backup.** Gli upload riprendono a blocchi nella sessione attiva. Le impronte proteggono la copia originale prima di renderla disponibile offline. L’utente può scaricare in automatico, scaricare a richiesta o rimuovere soltanto la copia locale. ZIP v1 e v2 mantengono formato e verifiche. La preparazione richiede la disponibilità degli originali e i viaggi ripristinati attendono una conferma prima della pubblicazione su Drive.
+
+## Verifiche della 2.0.0
+
+La baseline 1.0.2 ha superato 10 prove di dominio, 17 prove browser e la distribuzione statica HTTPS con 241 file prima dell’intervento. La 2.0.0 include 234 risorse in precache e 249 file nell’artefatto statico.
+
+| Verifica | Evidenza |
+| --- | --- |
+| Dominio | 14 prove con Node.js 24.11.1. Dieci regressioni esistenti e quattro prove su registro causale, eliminazione concorrente, impronte divergenti e riferimenti invalidi. |
+| Edge con Drive simulato | Due profili indipendenti con IndexedDB separati. Autorizzazione, prova tecnica sintetica e lettura dalla seconda sessione, anteprima locale/remota, Cina e Sud America creato offline, rinomina con ID invariato, nota, soggiorno, importo e colore, originale PDF con SHA-256 verificata e rifiuto della copia alterata, upload e download interrotti, quota Drive, rollback locale, conflitto offline e sua risoluzione, cancellazioni anche con modifiche in coda, token revocato, account diverso e importazione su conferma. |
+| Regressioni Edge | Conservate le 17 prove funzionali che coprono i layout, la consultazione offline, l’aggiornamento della PWA, la migrazione IndexedDB, il PDF sintetico da 260 MiB, lo ZIP oltre 250 MB, i backup in parti e la condivisione nativa simulata. |
+| Aggiornamento reale dalla build 1.0.2 | Il test serve il commit `19555ad` e lo aggiorna sullo stesso indirizzo alla 2.0.0. Confronta integralmente record, Blob e relative impronte, preferenza valutaria, rotazione colori e identità del manifest. Verifica lo schema 2 → 3 e l’avvio offline con il logo e le icone originali. |
+| Distribuzione HTTPS | La suite verifica l’artefatto locale `dist/ithaca-next/`, la registrazione PWA sotto il percorso del progetto, la cache offline e le esclusioni di backup, test, dipendenze e file temporanei. L’origine OAuth configurata pubblicamente è `https://antoniomerone.github.io`. |
+| Google Drive reale e iPhone fisico | In attesa dell’autorizzazione interattiva Google e della prova su iPhone. La registrazione dell’origine nella console Google Cloud resta da verificare. La guida separa prova tecnica, collaudo funzionale con due sessioni e verifiche standalone su iPhone. |
+
+## File della 2.0.0
+
+- Moduli Drive in `src/sync/{config,google-auth,drive-client,archive,engine,operations,storage}.js`. Integrazione locale in `src/db.js` e `src/app.js`.
+- Impostazioni Drive in `src/views/drive.js`. Integrazioni nel visualizzatore, nei backup, negli editor e negli indicatori in `src/views/{documents,settings,items,notes,trips}.js` e `src/ui.js`.
+- Configurazione e build in `index.html`, `src/preferences.js`, `package.json`, `package-lock.json`, `sw.js` e `sw-assets.js`.
+- Prove e dati sintetici in `tests/{browser,drive-fixture,static-https,sync.test}.mjs`. Istruzioni operative in `README.md` e `ITHACA_GOOGLE_DRIVE_SETUP.md`.
+
+## Impostazioni e indicatore
+
+[Impostazioni Drive con account sintetico](screenshots/12-google-drive-impostazioni.png) · [Indicatore nel Riepilogo di Cina](screenshots/13-google-drive-indicatore.png)
+
+## Limiti operativi
+
+Il collegamento a una cartella creata fuori dall’app richiede che sia già visibile con `drive.file`. La guida spiega la differenza tra selezione per ID e concessione di accesso per file. La radice si inizializza su un solo dispositivo. Il protocollo conserva cronologia e file storici dopo le eliminazioni logiche. La cache e il registro possono quindi crescere con l’uso. Se lo spazio diventa insufficiente l’operazione interessata si ferma e i dati locali già salvati restano disponibili. Gli upload riprendono durante la sessione e riutilizzano gli stessi ID quando si ritenta dopo un riavvio. I download richiedono memoria e quota sufficienti per il Blob finale. Per l’origine e la configurazione dei popup si applica il flusso ufficiale di Google. [Guida e collaudo reale](ITHACA_GOOGLE_DRIVE_SETUP.md) · [Google Identity Services](https://developers.google.com/identity/oauth2/web/guides/get-google-api-clientid)
+
+## Storico della versione 1.0.2
 
 ## Esito delle cinque modifiche
 

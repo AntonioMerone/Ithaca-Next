@@ -1,8 +1,9 @@
 import { recordStores, validateRecord, validateGraph, requireValue, record, stamp, generalCategory, palette, bySort, newItem } from './model.js';
+import { syncStores, createSyncStorage } from './sync/storage.js';
 
 export const databaseName = 'ithaca-next';
-export const schemaVersion = 2;
-const stores = [...recordStores, 'blobs', 'meta'];
+export const schemaVersion = 3;
+const stores = [...recordStores, 'blobs', 'meta', ...syncStores];
 const channel = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('ithaca-next:data') : null;
 const subscribers = new Set();
 channel?.addEventListener('message', () => subscribers.forEach(fn => fn()));
@@ -32,6 +33,12 @@ export function upgradeSchema(db, tx, oldVersion, newVersion = schemaVersion) {
     covers.createIndex('tripId', 'tripId', { unique: true });
     const suggestions = db.createObjectStore('suggestions', { keyPath: 'id' });
     suggestions.createIndex('key', 'key', { unique: true });
+  }
+  if (oldVersion < 3 && newVersion >= 3) {
+    for (const name of syncStores) {
+      const store = db.createObjectStore(name, { keyPath: 'id' });
+      if (['syncLog', 'syncQueue', 'syncConflicts'].includes(name)) store.createIndex('tripId', 'tripId');
+    }
   }
 }
 
@@ -77,7 +84,6 @@ export function createRepository(db) {
     try {
       const result = await action(api);
       await completion;
-      if (mode === 'readwrite') channel?.postMessage('changed');
       return result;
     } catch (error) {
       try { tx.abort(); } catch { /* transaction already finished */ }
@@ -86,20 +92,37 @@ export function createRepository(db) {
     }
   }
 
-  const write = action => transact(stores, 'readwrite', action);
+  const notify = () => channel?.postMessage('changed');
+  const localChanges = new Set();
+  const sync = createSyncStorage(transact, stores, () => { notify(); subscribers.forEach(fn => fn()); });
+  const write = async (action, { importing = false } = {}) => {
+    const result = await transact(stores, 'readwrite', async t => {
+      const binding = await t.get('syncState', 'binding');
+      if (!binding) return action(t);
+      const journal = sync.capture(t, binding);
+      const result = await action(journal.transaction);
+      await journal.commit(importing);
+      return result;
+    });
+    notify();
+    localChanges.forEach(fn => fn());
+    return result;
+  };
   const validate = (name, data) => validateRecord(name, data);
   async function own(t, name, id, tripId) {
     const row = id ? await t.get(name, id) : null;
     requireValue(row && (name === 'trips' || row.tripId === tripId), 'Il contenuto non è più disponibile.');
     return row;
   }
-  async function save(t, name, row, creating) {
+  async function save(t, name, row, creating, base) {
     if (creating) {
       await t.add(name, validate(name, row));
       return row;
     }
-    const old = await own(t, name, row.id, row.tripId);
-    requireValue((old.revision ?? 0) === (row.revision ?? 0), 'Il contenuto è cambiato in un’altra scheda. Riaprilo prima di salvarlo.');
+    const old = await t.get(name, row.id);
+    if ((!old || (old.revision ?? 0) !== (row.revision ?? 0)) && t.saveDraft && base) return t.saveDraft(name, base, row);
+    requireValue(old && (name === 'trips' || old.tripId === row.tripId) && (old.revision ?? 0) === (row.revision ?? 0),
+      'Il contenuto è cambiato in un’altra scheda. Riaprilo prima di salvarlo.');
     const next = stamp(row);
     await t.put(name, validate(name, next));
     return next;
@@ -124,11 +147,14 @@ export function createRepository(db) {
   }
 
   return {
+    sync,
+    onLocalChange(fn) { localChanges.add(fn); return () => localChanges.delete(fn); },
     async snapshot(includeBlobs = false) {
       const names = includeBlobs ? [...recordStores, 'blobs'] : recordStores;
       return transact(names, 'readonly', async t => Object.fromEntries(await Promise.all(names.map(async name => [name, await t.all(name)]))));
     },
     getBlob: id => transact(['blobs'], 'readonly', async t => (await t.get('blobs', id))?.blob),
+    localAssetBytes: () => transact(['blobs'], 'readonly', async t => (await t.all('blobs')).reduce((size, row) => size + row.blob.size, 0)),
     createTrip: fields => write(async t => {
       const rotation = (await t.get('meta', 'rotation'))?.value ?? (await t.all('trips')).length;
       const trip = record({ ...fields, color: Object.keys(palette)[rotation % Object.keys(palette).length] });
@@ -137,8 +163,8 @@ export function createRepository(db) {
       await t.put('meta', { id: 'rotation', value: rotation + 1 });
       return trip;
     }),
-    updateTrip: (trip, cover) => write(async t => {
-      await save(t, 'trips', trip, false);
+    updateTrip: (trip, cover, base) => write(async t => {
+      await save(t, 'trips', trip, false, base);
       if (cover === undefined) return;
       const [old] = await t.by('covers', 'tripId', trip.id);
       if (old) await removeAsset(t, 'covers', old.id);
@@ -158,10 +184,10 @@ export function createRepository(db) {
       }
       await t.remove('trips', id);
     }),
-    saveCategory: (row, creating) => write(async t => {
+    saveCategory: (row, creating, base) => write(async t => {
       await own(t, 'trips', row.tripId);
       if (creating) row = { ...row, order: nextOrder(await t.by('categories', 'tripId', row.tripId)) };
-      return save(t, 'categories', row, creating);
+      return save(t, 'categories', row, creating, base);
     }),
     deleteCategory: (tripId, id) => write(async t => {
       const category = await own(t, 'categories', id, tripId);
@@ -186,7 +212,7 @@ export function createRepository(db) {
         if (item.order !== order) await t.put(name, stamp({ ...item, order }));
       }
     }),
-    saveItem: (row, { creating = false, files = [], noteId, noteRevision, category } = {}) => write(async t => {
+    saveItem: (row, { creating = false, files = [], noteId, noteRevision, category, base } = {}) => write(async t => {
       await own(t, 'trips', row.tripId);
       if (noteId) {
         const source = await own(t, 'notes', noteId, row.tripId);
@@ -199,9 +225,9 @@ export function createRepository(db) {
         await own(t, 'categories', row.categoryId, row.tripId);
       }
       if (row.legacyDayId) await own(t, 'days', row.legacyDayId, row.tripId);
-      const old = creating ? null : await own(t, 'items', row.id, row.tripId);
+      const old = creating ? null : await t.get('items', row.id);
       if (!old || old.categoryId !== row.categoryId) row = { ...row, order: nextOrder(await t.by('items', 'categoryId', row.categoryId)) };
-      const saved = await save(t, 'items', row, creating);
+      const saved = await save(t, 'items', row, creating, base);
       await addFiles(t, saved.tripId, saved.id, files);
       if (noteId) await t.remove('notes', noteId);
       return saved;
@@ -217,17 +243,17 @@ export function createRepository(db) {
       for (const file of await t.by('files', 'itemId', id)) await removeAsset(t, 'files', file.id);
       await t.remove('items', id);
     }),
-    saveNote: (row, creating) => write(async t => { await own(t, 'trips', row.tripId); return save(t, 'notes', row, creating); }),
+    saveNote: (row, creating, base) => write(async t => { await own(t, 'trips', row.tripId); return save(t, 'notes', row, creating, base); }),
     deleteNote: (tripId, id) => write(async t => { await own(t, 'notes', id, tripId); await t.remove('notes', id); }),
-    saveDay: (row, creating) => write(async t => { await own(t, 'trips', row.tripId); return save(t, 'days', row, creating); }),
+    saveDay: (row, creating, base) => write(async t => { await own(t, 'trips', row.tripId); return save(t, 'days', row, creating, base); }),
     addFiles: (tripId, itemId, files, label) => write(async t => {
       await own(t, 'trips', tripId);
       if (itemId) await own(t, 'items', itemId, tripId);
       await addFiles(t, tripId, itemId, files, label);
     }),
-    updateFile: file => write(async t => {
+    updateFile: (file, base) => write(async t => {
       if (file.itemId) await own(t, 'items', file.itemId, file.tripId);
-      await save(t, 'files', file, false);
+      await save(t, 'files', file, false, base);
     }),
     deleteFile: (tripId, id) => write(async t => { await own(t, 'files', id, tripId); await removeAsset(t, 'files', id); }),
     putSuggestion: row => write(async t => {
@@ -247,7 +273,7 @@ export function createRepository(db) {
           }
         }
         for (const [id, blob] of blobs) await t.add('blobs', { id, blob });
-      });
+      }, { importing: true });
     }
   };
 }

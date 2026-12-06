@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { serve } from './server.mjs';
 import { demo, samplePdf, samplePng } from './fixtures.mjs';
+import { simulatedDrive } from './drive-fixture.mjs';
 import { addDays, today } from '../src/dates.js';
 import { formatMoney } from '../src/money.js';
 import { record, tripPalette } from '../src/model.js';
@@ -20,7 +21,8 @@ let browser;
 let buildTag = '';
 const screens = new URL('../screenshots/', import.meta.url);
 const releaseScreens = new Set(['01-homepage-desktop.png', '02-riepilogo-mobile.png', '03-note-mobile.png',
-  '09-aggiungi-nota-mobile.png', '10-riepilogo-desktop.png', '11-colore-viaggio-mobile.png']);
+  '09-aggiungi-nota-mobile.png', '10-riepilogo-desktop.png', '11-colore-viaggio-mobile.png',
+  '12-google-drive-impostazioni.png', '13-google-drive-indicatore.png']);
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function digestFile(path) {
   const hash = createHash('sha256');
@@ -357,7 +359,7 @@ test('Edge · Categorie indipendenti, checklist, conversione atomica e cancellaz
   } finally { await context.close(); }
 });
 
-test('Edge · Migrazione IndexedDB 1→2, quota simulata e rollback transazionale', { timeout: 55_000 }, async () => {
+test('Edge · Migrazione IndexedDB 1→3, quota simulata e rollback transazionale', { timeout: 55_000 }, async () => {
   const { context, page, errors } = await setup(768);
   try {
     await page.goto(server.url + 'assets/favicon-32x32.png');
@@ -911,10 +913,242 @@ test('Edge · Dieci colori, contrasto, anteprima, annullamento e salvataggio con
   } finally { await context.close(); }
 });
 
-test('Edge · Aggiornamento reale da 1.0.1, confronto integrale di IndexedDB e asset ufficiali offline', { timeout: 75_000 }, async () => {
+test('Edge · Drive simulato, due archivi indipendenti, offline, conflitti, originali e ripresa', { timeout: 125_000 }, async () => {
+  const first = await setup(390);
+  const second = await setup(430);
+  const A = first.page;
+  const B = second.page;
+  const drive = simulatedDrive();
+  const openDrive = async page => {
+    await page.goto(server.url + '#/settings/drive');
+    await heading(page, 'Google Drive e sincronizzazione');
+  };
+  const identify = async (page, buttonLabel, outcome = 'primary') => {
+    await page.waitForFunction(() => window.google?.accounts?.oauth2);
+    await page.evaluate(value => { window.syntheticAuth = value; }, outcome);
+    await button(page, buttonLabel).click();
+  };
+  const synchronize = async page => {
+    await button(page, 'Sincronizza adesso').click();
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(element =>
+      element.textContent === 'Sincronizza adesso' && !element.disabled));
+    await page.getByText('Informazioni sincronizzate', { exact: true }).waitFor(waitOptions);
+    await page.getByText('0 modifiche in attesa', { exact: false }).waitFor(waitOptions);
+  };
+  const change = (page, kind, value) => page.evaluate(async ({ kind, value }) => {
+    const { openDatabase, createRepository } = await import('./src/db.js');
+    const { record, newItem, newStay } = await import('./src/model.js');
+    const db = await openDatabase();
+    const repo = createRepository(db);
+    try {
+      const state = await repo.snapshot();
+      const trip = state.trips.find(row => row.name === 'Cina');
+      const category = state.categories.find(row => row.tripId === trip?.id && row.isGeneral);
+      if (kind === 'trip') return (await repo.createTrip({ name: value, startDate: null, endDate: null })).id;
+      if (kind === 'rename-trip') {
+        const source = state.trips.find(row => row.id === value.id);
+        return repo.updateTrip({ ...source, name: value.name }, undefined, source);
+      }
+      if (kind === 'delete-trip') return repo.deleteTrip(value);
+      if (kind === 'note-in') return repo.saveNote(record({ tripId: value, text: 'Prima della cancellazione' }), true);
+      if (kind === 'note') return (await repo.saveNote(record({ tripId: trip.id, text: value }), true)).id;
+      if (kind === 'edit') {
+        const note = state.notes.find(row => row.id === value.id);
+        return repo.saveNote({ ...note, text: value.text }, false, note);
+      }
+      if (kind === 'delete') return repo.deleteNote(trip.id, value);
+      if (kind === 'hotel') return repo.saveItem(newItem(trip.id, category.id, { type: 'stay', title: value, stay: { ...newStay(), city: 'Pechino' } }), { creating: true });
+      if (kind === 'expense') return repo.saveItem(newItem(trip.id, category.id, { title: value, cost: { amount: 12500, paid: 10000, currency: 'EUR' } }), { creating: true });
+      if (kind === 'color') return repo.updateTrip({ ...trip, color: value }, undefined, trip);
+      if (kind === 'rollback') {
+        const add = IDBObjectStore.prototype.add;
+        IDBObjectStore.prototype.add = function (...args) {
+          if (this.name === 'syncQueue') throw new DOMException('Quota sintetica', 'QuotaExceededError');
+          return add.apply(this, args);
+        };
+        try { await repo.saveNote(record({ tripId: trip.id, text: value }), true); }
+        catch (error) { return error.name; }
+        finally { IDBObjectStore.prototype.add = add; }
+      }
+      if (kind === 'import') return repo.importRecords(value, new Map());
+      return state;
+    } finally { db.close(); }
+  }, { kind, value });
+
+  try {
+    await drive.install(first.context);
+    await drive.install(second.context);
+    await A.goto(server.url);
+    const tripPath = await addTrip(A, 'Cina');
+    await openDrive(A);
+    await identify(A, 'Collega Google Drive', 'denied');
+    await A.getByRole('alert').getByText(/non ha concesso/).waitFor(waitOptions);
+    await identify(A, 'Collega Google Drive', 'popup');
+    await A.getByRole('alert').getByText(/popup/).waitFor(waitOptions);
+    await identify(A, 'Collega Google Drive');
+    await A.getByText('Collaudo Drive con dati sintetici', { exact: true }).click();
+    await button(A, 'Crea e verifica la prova').click();
+    await A.getByText(/File sintetici verificati su Drive/).waitFor(waitOptions);
+    const probe = await A.getByLabel('Identificativo cartella di collaudo').inputValue();
+    await button(A, 'Prepara nuovo archivio ITHACA').click();
+    await A.getByText('1 viaggio locale · 0 viaggi su Drive').waitFor(waitOptions);
+    await button(A, 'Crea e collega archivio').click();
+    await A.getByText('Informazioni sincronizzate', { exact: true }).waitFor(waitOptions);
+    await A.getByLabel('Sincronizzazione automatica').uncheck();
+
+    await openDrive(B);
+    await identify(B, 'Collega Google Drive');
+    await B.getByText('Collaudo Drive con dati sintetici', { exact: true }).click();
+    await B.getByLabel('Identificativo cartella di collaudo').fill(probe);
+    await button(B, 'Verifica la prova esistente').click();
+    await B.getByText(/File sintetici verificati su Drive/).waitFor(waitOptions);
+    await B.getByText('0 viaggi locali · 1 viaggio su Drive').waitFor(waitOptions);
+    await button(B, 'Collega archivio').click();
+    await B.getByText('Informazioni sincronizzate', { exact: true }).waitFor(waitOptions);
+    await B.getByLabel('Sincronizzazione automatica').uncheck();
+    await B.getByLabel('Download automatico dei documenti').uncheck();
+    const china = (await change(B)).trips[0];
+    assert.equal(china.name, 'Cina');
+    assert.equal(tripPath, '/trip/' + china.id);
+
+    assert.equal(await change(A, 'rollback', 'Questa nota non deve apparire'), 'QuotaExceededError');
+    const note = await change(A, 'note', 'Prima nota condivisa');
+    drive.loseResponse('operation');
+    await synchronize(A);
+    await synchronize(B);
+    assert.deepEqual((await change(B)).notes.map(row => row.text), ['Prima nota condivisa']);
+    await change(B, 'hotel', 'Hotel sintetico');
+    await synchronize(B);
+    await synchronize(A);
+    assert.equal((await change(A)).items[0].title, 'Hotel sintetico');
+
+    await change(A, 'expense', 'Spesa sintetica');
+    await change(A, 'color', 'azzurro');
+    await synchronize(A);
+    await synchronize(B);
+    assert.equal((await change(B)).trips[0].color, 'azzurro');
+    await B.goto(server.url + '#' + tripPath);
+    await heading(B, 'Cina');
+    await B.getByText(formatMoney(12500, 'EUR'), { exact: false }).first().waitFor(waitOptions);
+    await link(main(B), 'Documenti').click();
+    await button(B, 'Aggiungi documenti').click();
+    const original = Buffer.from(samplePdf(2, 2));
+    await B.locator('input[type=file]').setInputFiles({ name: 'Drive originale.pdf', mimeType: 'application/pdf', buffer: original });
+    await button(B, 'Salva file').click();
+    await B.getByText('Drive originale.pdf', { exact: true }).waitFor(waitOptions);
+    drive.loseResponse('asset');
+    await openDrive(B);
+    await B.reload();
+    await heading(B, 'Google Drive e sincronizzazione');
+    await identify(B, 'Ricollega Google Drive');
+    await synchronize(B);
+    await A.getByLabel('Download automatico dei documenti').uncheck();
+    await synchronize(A);
+    const document = (await change(A)).files[0];
+    assert.equal(document.name, 'Drive originale.pdf');
+    assert.equal((await repositoryState(A, true)).blobs.length, 0);
+
+    // Navigating via hash retains the authorization held in the page.
+    await A.evaluate(path => { location.hash = path; }, tripPath + '/documents/' + document.id);
+    await heading(A, document.name);
+    drive.corruptDownload('asset');
+    await button(A, 'Scarica documento').click();
+    await A.getByText('L’impronta dell’allegato Drive non corrisponde.').waitFor(waitOptions);
+    assert.equal((await repositoryState(A, true)).blobs.length, 0);
+    drive.interruptDownload('asset');
+    await button(A, 'Scarica documento').click();
+    await A.getByText('Pagina 1 di 2').waitFor(waitOptions);
+    assert.equal(Buffer.from((await repositoryState(A, true)).blobs[0].sha).toString('hex'), digest(original));
+    await first.context.setOffline(true);
+    await second.context.setOffline(true);
+    await A.getByText('Pagina 1 di 2').waitFor(waitOptions);
+    await change(A, 'edit', { id: note, text: 'Versione A' });
+    await change(B, 'edit', { id: note, text: 'Versione B' });
+    await change(B, 'note', 'Altra modifica offline');
+    await first.context.setOffline(false);
+    await second.context.setOffline(false);
+    await A.evaluate(() => { location.hash = '/settings/drive'; });
+    await heading(A, 'Google Drive e sincronizzazione');
+    await synchronize(A);
+    await button(B, 'Sincronizza adesso').click();
+    await heading(B, 'Modifiche da riconciliare');
+    await button(B, 'Confronta nota · Cina').click();
+    const conflict = B.getByRole('dialog', { name: 'Scegli una versione' });
+    await conflict.getByText('Versione A').waitFor(waitOptions);
+    await conflict.getByText('Versione B').waitFor(waitOptions);
+    await conflict.locator('.panel').filter({ hasText: 'Versione B' }).getByRole('button', { name: 'Usa questa versione' }).click();
+    await synchronize(B);
+    await synchronize(A);
+    assert.deepEqual((await change(A)).notes.map(row => row.text).sort(), ['Altra modifica offline', 'Versione B']);
+
+    await change(B, 'delete', note);
+    await first.context.setOffline(true);
+    const south = await change(A, 'trip', 'Sud America');
+    await first.context.setOffline(false);
+    drive.exhaustQuota(true);
+    await button(A, 'Sincronizza adesso').click();
+    await A.getByRole('alert').getByText(/spazio disponibile su Google Drive/).waitFor(waitOptions);
+    assert.equal((await change(A)).trips.length, 2);
+    drive.exhaustQuota(false);
+    await synchronize(A);
+    await synchronize(B);
+    await synchronize(A);
+    assert.deepEqual((await change(A)).notes.map(row => row.text), ['Altra modifica offline']);
+    assert.deepEqual((await change(B)).trips.map(row => row.name).sort(), ['Cina', 'Sud America']);
+    assert.deepEqual(drive.files().filter(row => row.appProperties.kind === 'trip').map(row => row.name).sort(), ['Cina', 'Sud America']);
+    assert.equal(drive.files().filter(row => row.appProperties.kind === 'archive').length, 1);
+    assert.equal(drive.files().filter(row => row.appProperties.kind === 'asset').length, 1);
+    assert.equal(new Set(drive.files().filter(row => row.appProperties.kind === 'operation').map(row => row.appProperties.logical)).size,
+      drive.files().filter(row => row.appProperties.kind === 'operation').length);
+    const southFolder = drive.files().find(row => row.appProperties.kind === 'trip' && row.appProperties.trip === south);
+    await change(B, 'rename-trip', { id: south, name: 'Ande' });
+    await synchronize(B);
+    await synchronize(A);
+    assert.equal(drive.files().find(row => row.id === southFolder.id).name, 'Ande');
+    assert.equal((await change(A)).trips.find(row => row.id === south).name, 'Ande');
+    await screenshot(A, '12-google-drive-impostazioni.png');
+
+    drive.revoke(true);
+    await button(A, 'Sincronizza adesso').click();
+    await A.getByRole('alert').getByText(/scaduta o è stata revocata/).waitFor(waitOptions);
+    drive.revoke(false);
+    await identify(A, 'Ricollega Google Drive', 'other');
+    await A.getByRole('alert').getByText(/associato a un altro account/).waitFor(waitOptions);
+    await identify(A, 'Ricollega Google Drive');
+    await synchronize(A);
+    await A.evaluate(path => { location.hash = path; }, tripPath);
+    await heading(A, 'Cina');
+    await A.getByRole('link', { name: 'Informazioni sincronizzate' }).waitFor(waitOptions);
+    await screenshot(A, '13-google-drive-indicatore.png');
+
+    const imported = { trips: [record({ name: 'Copia dal backup', color: 'terra', startDate: null, endDate: null })],
+      categories: [], items: [], files: [], covers: [], notes: [], days: [], suggestions: [] };
+    imported.categories.push(record({ tripId: imported.trips[0].id, name: 'Generale', isGeneral: true, color: 'terra', icon: 'folder', order: 0 }));
+    await change(A, 'import', imported);
+    await A.evaluate(() => { location.hash = '/settings/drive'; });
+    await A.getByText('1 viaggio importato in attesa di conferma.').waitFor(waitOptions);
+    await synchronize(A);
+    await synchronize(B);
+    assert.ok(!(await change(B)).trips.some(trip => trip.name === 'Copia dal backup'));
+    await button(A, 'Includi i viaggi importati').click();
+    await button(A, 'Includi viaggi').click();
+    await synchronize(A);
+    await synchronize(B);
+    assert.ok((await change(B)).trips.some(trip => trip.name === 'Copia dal backup'));
+    await change(B, 'note-in', imported.trips[0].id);
+    await change(B, 'delete-trip', imported.trips[0].id);
+    await synchronize(B);
+    await synchronize(A);
+    assert.ok(!(await change(A)).trips.some(trip => trip.id === imported.trips[0].id));
+    assert.deepEqual(first.errors, []);
+    assert.deepEqual(second.errors, []);
+  } finally { await Promise.all([first.context.close(), second.context.close()]); }
+});
+
+test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e asset ufficiali offline', { timeout: 75_000 }, async () => {
   const root = new URL('../', import.meta.url);
   const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
-  const baseline = '586f2260e954bf9971cdae4291c4f79ea73b268a';
+  const baseline = '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a';
   const archive = unzipSync(execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'archive', '--format=zip', baseline,
     'src', 'assets', 'vendor', 'index.html', 'manifest.webmanifest', 'sw.js', 'sw-assets.js'], { cwd: gitRoot, maxBuffer: 20 * 1024 * 1024 }));
   let latest = false;
@@ -925,7 +1159,7 @@ test('Edge · Aggiornamento reale da 1.0.1, confronto integrale di IndexedDB e a
     await heading(page, 'I miei viaggi');
     await page.waitForFunction(() => navigator.serviceWorker.controller);
     const versionShown = () => page.evaluate(async () => (await import('./src/preferences.js')).version);
-    assert.equal(await versionShown(), '1.0.1');
+    assert.equal(await versionShown(), '1.0.2');
     const cover = new Blob([archive['assets/icon-192.png']], { type: 'image/png' });
     const example = demo(today(), cover);
     example.records.suggestions.push(record({ name: 'Musei', key: 'musei', color: 'terra', icon: 'book', hidden: false }));
@@ -961,12 +1195,13 @@ test('Edge · Aggiornamento reale da 1.0.1, confronto integrale di IndexedDB e a
     await button(page, 'Aggiorna').waitFor(waitOptions);
     await Promise.all([page.waitForEvent('load', { timeout: 20_000 }), button(page, 'Aggiorna').click()]);
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '1.0.2');
+    assert.equal(await versionShown(), '2.0.0');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');
     assert.deepEqual(await repositoryState(page, true), before);
-    assert.deepEqual(await settingsState(), beforeSettings);
+    assert.equal(beforeSettings.schema, 2);
+    assert.deepEqual(await settingsState(), { ...beforeSettings, schema: 3 });
     const offline = await page.evaluate(async () => {
       const manifest = await (await fetch('./manifest.webmanifest')).json();
       const href = rel => document.querySelector('link[rel="' + rel + '"]').getAttribute('href');

@@ -13,7 +13,7 @@ const fileUrl = file => tripPath(file.tripId, 'documents/' + file.id);
 
 async function exportFile(ctx, file) {
   await ctx.run(async () => {
-    const blob = await ctx.repo.getBlob(file.id);
+    const blob = await ctx.repo.getBlob(file.id) ?? (ctx.sync.shared(file.tripId) ? await ctx.sync.download(file.id) : null);
     requireValue(blob, 'Il file originale non è disponibile.');
     download(blob, fileName(file));
   });
@@ -22,7 +22,7 @@ async function exportFile(ctx, file) {
 function editFile(ctx, file) {
   const box = dialog('Modifica documento', form(async data => {
     try {
-      await ctx.repo.updateFile({ ...file, name: clean(data.get('name')), itemId: optional(data.get('item')), label: optional(data.get('label')) });
+      await ctx.repo.updateFile({ ...file, name: clean(data.get('name')), itemId: optional(data.get('item')), label: optional(data.get('label')) }, file);
       box.close();
       await ctx.refresh();
       ctx.redraw();
@@ -35,7 +35,7 @@ function editFile(ctx, file) {
 }
 
 async function removeFile(ctx, file, onDelete) {
-  if (!await confirmAction('Eliminare il documento?', '“' + file.name + '” verrà rimosso dal viaggio e dalle informazioni collegate.', 'Elimina documento')) return;
+  if (!await confirmAction('Eliminare il documento?', '“' + file.name + '” verrà rimosso dal viaggio e dalle informazioni collegate.' + ctx.sharedDeletion(file.tripId), 'Elimina documento')) return;
   await ctx.run(async () => {
     await ctx.repo.deleteFile(ctx.trip.id, file.id);
     await ctx.refresh();
@@ -71,7 +71,7 @@ export function uploadDialog(ctx, itemId = '') {
 
 export function fileRow(ctx, file, { controls = false } = {}) {
   const item = ctx.data.item(file.itemId);
-  return line(file.name, join(item?.title, fileInfo(file)), fileUrl(file), {
+  const row = line(file.name, join(item?.title, fileInfo(file)), fileUrl(file), {
     icon: pdf(file) ? 'file' : 'image', color: pdf(file) ? 'terra' : 'lavanda',
     after: controls ? menu('Menu documento ' + file.name, [
       menuButton('Rinomina o collega', () => editFile(ctx, file)),
@@ -79,6 +79,15 @@ export function fileRow(ctx, file, { controls = false } = {}) {
       menuButton('Elimina', () => removeFile(ctx, file), true)
     ]) : null
   });
+  if (ctx.sync.shared(file.tripId)) {
+    const status = el('small', { class: 'muted' });
+    row.querySelector('.row-copy')?.append(status);
+    ctx.repo.getBlob(file.id).then(blob => {
+      if (!ctx.active()) return;
+      status.textContent = blob ? 'Disponibile offline' : 'Da scaricare';
+    }).catch(() => { status.textContent = 'Stato documento non disponibile'; });
+  }
+  return row;
 }
 
 export function documents(ctx, item = null) {
@@ -184,9 +193,24 @@ export function viewer(ctx, file) {
   const preview = el('div', { class: 'panel preview', 'aria-label': 'Anteprima documento' }, muted('Apertura del file…'));
   const buttons = toolbar();
   const item = ctx.data.item(file.itemId);
+  const removeLocal = menuButton('Rimuovi solo la copia locale', () => ctx.run(async () => {
+    if (await confirmAction('Rimuovere la copia locale?', 'Potrai scaricare nuovamente il documento da Drive.', 'Rimuovi copia locale')) await ctx.sync.evict(file.id);
+  }));
+  removeLocal.hidden = true;
   ctx.repo.getBlob(file.id).then(async blob => {
     if (!ctx.active()) return;
-    if (!blob) { preview.replaceChildren(muted('Il file originale non è disponibile.')); return; }
+    if (!blob) {
+      const shared = ctx.sync.shared(file.tripId);
+      preview.replaceChildren(...[muted(shared ? navigator.onLine ? 'Il documento deve essere scaricato da Google Drive.' : 'Il documento deve essere scaricato. Torna online per aprirlo.' : 'Il file originale non è disponibile.'),
+        shared && navigator.onLine && action('Scarica documento', () => ctx.run(async () => {
+          preview.replaceChildren(muted('Download in corso…'));
+          try { await ctx.sync.download(file.id); if (ctx.active()) ctx.redraw(); }
+          catch (error) { if (ctx.active()) { ctx.redraw(); ctx.toast(ctx.formError(error).message); } }
+        }), { class: 'primary', icon: 'download' })].filter(Boolean));
+      return;
+    }
+    if (ctx.sync.shared(file.tripId) && await ctx.repo.sync.asset(file.id)) removeLocal.hidden = false;
+    if (!ctx.active()) return;
     const name = fileName(file);
     buttons.prepend(action('Esporta file', () => ctx.run(() => download(blob, name)), { class: 'primary', icon: 'download' }));
     const shareData = shareableFile(blob, name);
@@ -203,6 +227,7 @@ export function viewer(ctx, file) {
   }).catch(() => { if (ctx.active()) preview.replaceChildren(muted('Anteprima non disponibile. Esporta il file originale per aprirlo sul dispositivo.')); });
   return [file.name, el('div', { class: 'stack' }, title(file.name, join(ctx.trip.name, fileInfo(file)),
     menu('Menu documento', [menuButton('Rinomina o collega', () => editFile(ctx, file)),
+      removeLocal,
       menuButton('Elimina documento', () => removeFile(ctx, file, () => ctx.back(tripPath(ctx.trip.id, 'documents'))), true)])),
   buttons, item && nav('Apri informazione: ' + item.title, infoUrl(item.tripId, item.id), { class: 'text-link' }), preview)];
 }

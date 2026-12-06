@@ -42,7 +42,7 @@ async function removeTrip(ctx, trip) {
   const notes = ctx.snapshot.notes.filter(row => row.tripId === trip.id).length;
   const approved = await confirmAction('Eliminare il viaggio?', 'Verranno eliminati “' + trip.name + '”, ' +
     countLabel(items, 'informazione', 'informazioni') + ', ' + countLabel(docs, 'documento', 'documenti') + ' e ' +
-    countLabel(notes, 'appunto', 'appunti') + '.', 'Elimina viaggio');
+    countLabel(notes, 'appunto', 'appunti') + '.' + ctx.sharedDeletion(trip.id), 'Elimina viaggio');
   if (!approved) return;
   await ctx.run(async () => {
     await ctx.repo.deleteTrip(trip.id);
@@ -185,7 +185,7 @@ export function tripEditor(ctx, trip) {
       if (editing) {
         const photo = data.get('cover');
         const newCover = photo?.size ? await compressCover(photo) : data.has('removeCover') ? null : undefined;
-        await ctx.repo.updateTrip({ ...trip, ...values, color: data.get('color') }, newCover);
+        await ctx.repo.updateTrip({ ...trip, ...values, color: data.get('color') }, newCover, trip);
         await ctx.saved('Viaggio aggiornato.', tripPath(trip.id));
       } else {
         const newTrip = await ctx.repo.createTrip(values);

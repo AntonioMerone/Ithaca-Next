@@ -28,7 +28,8 @@ export function settings(ctx) {
   async function populate() {
     const [persisted, estimate] = await Promise.allSettled([navigator.storage?.persisted?.(), navigator.storage?.estimate?.()]);
     if (!ctx.active()) return;
-    const count = [...ctx.snapshot.files, ...ctx.snapshot.covers].reduce((sum, item) => sum + item.size, 0);
+    const count = await ctx.repo.localAssetBytes();
+    if (!ctx.active()) return;
     const stats = estimate.status === 'fulfilled' ? estimate.value : null;
     const persistence = persisted.status === 'fulfilled' ? persisted.value : undefined;
     storage.replaceChildren(...[muted('Documenti e copertine: ' + humanSize(count) + '.'),
@@ -42,12 +43,13 @@ export function settings(ctx) {
       }))));
     }
   }
-  populate();
+  populate().catch(error => { if (ctx.active()) storage.replaceChildren(muted(ctx.formError(error).message)); });
   return ['Impostazioni', el('div', { class: 'stack narrow' }, title('Impostazioni'),
     el('section', { class: 'panel section-panel' }, field('Valuta predefinita', currency, 'Usata per i nuovi costi.')),
     list([line('Suggerimenti per le categorie', 'Gestisci i nomi riutilizzabili', '/settings/categories', { icon: 'folder', color: 'lavanda' }),
       line('Backup e ripristino', backupReminder() ? 'È il momento di salvare una copia completa' : 'Esporta o importa i tuoi viaggi',
-        '/settings/backup', { icon: 'download', color: 'terra' })]),
+        '/settings/backup', { icon: 'download', color: 'terra' }),
+      line('Google Drive e sincronizzazione', 'Collega l’archivio ai tuoi dispositivi', '/settings/drive', { icon: 'cloud', color: 'lavanda' })]),
     el('section', { class: 'panel section-panel' }, sectionTitle('Archiviazione'), storage,
       muted('I tuoi dati rimangono sul dispositivo. Un backup ti permette di recuperarli se il browser cancella l’archivio.')),
     installHelp(ctx), muted('ithaca. · Next ' + version))];
@@ -179,6 +181,7 @@ export function backups(ctx) {
   async function saveZip(id, forceParts = false) {
     return perform(async () => {
       const { prepareBackup, writeSingleBackup, splitBackup } = await import('../backup.js');
+      await ctx.sync.ensureBackup(id);
       const snapshot = await ctx.repo.snapshot(true);
       const backup = prepareBackup(snapshot, id);
       const d = new Date();
@@ -233,6 +236,7 @@ export function backups(ctx) {
       const submitButton = single.querySelector('[type=submit]');
       submitButton.disabled = !ctx.snapshot.trips.length;
       done.append(toolbar(nav('Vai a I miei viaggi', '/', { class: 'button primary' })));
+      if (ctx.sync.current.binding && records.trips.length) done.append(muted('I viaggi importati restano locali fino alla conferma nelle impostazioni di Google Drive.'));
       importFile.value = '';
       ctx.toast('Backup importato.');
     });

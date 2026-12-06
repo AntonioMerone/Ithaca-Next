@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+
+export function simulatedDrive() {
+  const files = new Map();
+  const sessions = new Map();
+  const changes = [];
+  let serial = 0;
+  let losePath;
+  let failDownload;
+  let corruptDownload;
+  let quota;
+  let revoke;
+  const origin = 'https://www.googleapis.com';
+  const nextId = () => 'synthetic-' + ++serial;
+  const meta = file => file?.metadata;
+  const save = (metadata, content) => {
+    const file = { metadata: { ...metadata, ...(content ? { size: String(content.length) } : {}) }, content };
+    files.set(metadata.id, file);
+    changes.push({ file: file.metadata, fileId: metadata.id });
+    return file.metadata;
+  };
+  async function handle(route) {
+    const request = route.request();
+    const url = new URL(request.url());
+    const method = request.method();
+    const auth = request.headers().authorization;
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, PUT, PATCH, OPTIONS',
+      'access-control-allow-headers': '*', 'access-control-expose-headers': 'Location, Range, Content-Length' };
+    const send = (json, status = 200) => route.fulfill({ json, status, headers });
+    const error = (status, reason) => send({ error: { errors: [{ reason }] } }, status);
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    if (revoke || auth === 'Bearer synthetic-revoked') return error(401, 'authError');
+    assert.match(auth, /^Bearer synthetic-(primary|other)$/);
+    const path = url.pathname;
+    if (path === '/drive/v3/about') {
+      const emailAddress = auth.endsWith('other') ? 'altro@example.invalid' : 'viaggi@example.invalid';
+      return send({ user: { emailAddress, permissionId: emailAddress.split('@')[0] }, storageQuota: { limit: '1000000000', usage: '1000000' } });
+    }
+    if (path.endsWith('/generateIds')) return send({ ids: [nextId()] });
+    if (path.endsWith('/startPageToken')) return send({ startPageToken: String(changes.length) });
+    if (path === '/drive/v3/changes') {
+      const start = Number(url.searchParams.get('pageToken'));
+      const next = Math.min(changes.length, start + 2);
+      return send({ changes: changes.slice(start, next), ...(next < changes.length ? { nextPageToken: String(next) } : { newStartPageToken: String(next) }) });
+    }
+    if (path === '/drive/v3/files' && method === 'POST') {
+      const info = request.postDataJSON();
+      if (files.has(info.id)) return error(409, 'alreadyExists');
+      return send(save(info));
+    }
+    if (path === '/drive/v3/files') {
+      const q = url.searchParams.get('q');
+      const marks = [...q.matchAll(/key='([^']+)' and value='([^']+)'/g)];
+      const parent = /'([^']+)' in parents/.exec(q)?.[1];
+      const mime = /mimeType='([^']+)'/.exec(q)?.[1];
+      const all = [...files.values()].map(meta).filter(row => !row.trashed && (!parent || row.parents?.includes(parent)) &&
+        (!mime || mime === row.mimeType) && marks.every(([, key, value]) => row.appProperties?.[key] === value));
+      const start = Number(url.searchParams.get('pageToken') ?? 0);
+      const page = all.slice(start, start + 2);
+      return send({ files: page, ...(start + page.length < all.length ? { nextPageToken: String(start + page.length) } : {}) });
+    }
+    if (path.startsWith('/upload/') && method === 'POST') {
+      if (quota) return error(403, 'storageQuotaExceeded');
+      const info = request.postDataJSON();
+      if (files.has(info.id)) return error(409, 'alreadyExists');
+      const id = nextId();
+      sessions.set(id, { info, parts: [], size: 0 });
+      return route.fulfill({ status: 200, headers: { ...headers, location: origin + '/upload/drive/v3/files?upload_id=' + id } });
+    }
+    if (path.startsWith('/upload/') && method === 'PUT') {
+      const session = sessions.get(url.searchParams.get('upload_id'));
+      const range = request.headers()['content-range'];
+      const total = Number(range.split('/')[1]);
+      const ready = () => route.fulfill({ status: 308, headers: { ...headers, ...(session.size ? { range: 'bytes=0-' + (session.size - 1) } : {}) } });
+      if (range.includes('*')) return files.has(session.info.id) ? send(meta(files.get(session.info.id))) : ready();
+      assert.equal(Number(/bytes (\d+)/.exec(range)[1]), session.size);
+      const bytes = request.postDataBuffer();
+      session.size += bytes.length;
+      session.parts.push(bytes);
+      const result = session.size === total ? save(session.info, Buffer.concat(session.parts)) : null;
+      if (losePath === session.info.appProperties.kind) { losePath = undefined; return route.abort('failed'); }
+      return result ? send(result) : ready();
+    }
+    const id = path.split('/').at(-1);
+    const file = files.get(id);
+    if (!file) return error(404, 'notFound');
+    if (method === 'PATCH') return send(save({ ...file.metadata, ...request.postDataJSON() }, file.content));
+    if (url.searchParams.get('alt') === 'media') {
+      if (failDownload === file.metadata.appProperties.kind) { failDownload = undefined; return route.abort('failed'); }
+      if (corruptDownload === file.metadata.appProperties.kind) {
+        corruptDownload = undefined;
+        const bytes = Buffer.from(file.content);
+        bytes[0] ^= 1;
+        return route.fulfill({ body: bytes, headers, contentType: file.metadata.mimeType });
+      }
+      return route.fulfill({ body: file.content, headers, contentType: file.metadata.mimeType });
+    }
+    return send(file.metadata);
+  }
+  return {
+    async install(context) {
+      await context.route(origin + '/**', handle);
+      await context.route('https://accounts.google.com/gsi/client', route => route.fulfill({
+        contentType: 'application/javascript', body: `window.google = { accounts: { oauth2: { initTokenClient(options) { return {
+          requestAccessToken() { const outcome = window.syntheticAuth || 'primary';
+            if (outcome === 'denied') options.callback({ error: 'access_denied' });
+            else if (outcome === 'popup') options.error_callback({ type: 'popup_failed_to_open' });
+            else options.callback({ access_token: 'synthetic-' + outcome, scope: options.scope, expires_in: 3600 });
+          }
+        }; } } } };`
+      }));
+    },
+    files: () => [...files.values()].map(meta),
+    loseResponse(kind) { losePath = kind; },
+    interruptDownload(kind) { failDownload = kind; },
+    corruptDownload(kind) { corruptDownload = kind; },
+    exhaustQuota(value) { quota = value; },
+    revoke(value) { revoke = value; }
+  };
+}

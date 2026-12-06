@@ -25,7 +25,7 @@ export function categoryDialog(ctx, category) {
     try {
       const row = { ...(category ?? record({ tripId, isGeneral: false, order: 0 })), name: clean(data.get('name')),
         color: data.get('color'), icon: data.get('icon'), intro: optional(data.get('intro')) };
-      await ctx.repo.saveCategory(row, !category);
+      await ctx.repo.saveCategory(row, !category, category);
       box.close();
       await ctx.refresh();
       ctx.redraw();
@@ -71,7 +71,7 @@ export function itemMeta(item) {
 export async function removeItem(ctx, item, onDelete) {
   const files = ctx.data.attachments(item.id);
   if (!await confirmAction('Eliminare l’informazione?', 'Verrà eliminata “' + item.title + '”' +
-    (files.length ? ' insieme a ' + countLabel(files.length, 'allegato', 'allegati') : '') + '.', 'Elimina informazione')) return;
+    (files.length ? ' insieme a ' + countLabel(files.length, 'allegato', 'allegati') : '') + '.' + ctx.sharedDeletion(item.tripId), 'Elimina informazione')) return;
   await ctx.run(async () => {
     await ctx.repo.deleteItem(ctx.trip.id, item.id);
     await ctx.refresh();
@@ -186,7 +186,7 @@ export function checklist(ctx) {
 function saveNote(ctx, data, existing) {
   const text = clean(data.get('text'));
   requireValue(text, 'Scrivi una nota.');
-  return ctx.repo.saveNote({ ...(existing ?? record({ tripId: ctx.trip.id })), text }, !existing);
+  return ctx.repo.saveNote({ ...(existing ?? record({ tripId: ctx.trip.id })), text }, !existing, existing);
 }
 
 function quickNoteDialog(ctx) {
@@ -250,7 +250,7 @@ export function quickNotes(ctx) {
     action('Annulla modifica', () => { ctx.clean(); ctx.query({ edit: null }); ctx.redraw(); })));
   ctx.watchForm(quickForm);
   const remove = async row => {
-    if (!await confirmAction('Eliminare la nota?', 'La nota verrà rimossa dal viaggio.', 'Elimina nota')) return;
+    if (!await confirmAction('Eliminare la nota?', 'La nota verrà rimossa dal viaggio.' + ctx.sharedDeletion(tripId), 'Elimina nota')) return;
     await ctx.run(async () => {
       await ctx.repo.deleteNote(tripId, row.id);
       await ctx.refresh();

@@ -1,0 +1,201 @@
+import { config } from './config.js';
+
+const api = 'https://www.googleapis.com/drive/v3/';
+const uploads = 'https://www.googleapis.com/upload/drive/v3/files';
+const fileFields = 'id,name,mimeType,parents,appProperties,size,trashed';
+export const folderMime = 'application/vnd.google-apps.folder';
+export const quote = value => "'" + String(value).replace(/[\\']/g, '\\$&') + "'";
+export const property = (key, value) => 'appProperties has { key=' + quote(key) + ' and value=' + quote(value) + ' }';
+export const validDriveId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
+
+export class DriveError extends Error {
+  constructor(status, reason = '', retryAfter = 0) {
+    super(status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
+      : reason === 'storageQuotaExceeded' ? 'Lo spazio disponibile su Google Drive è esaurito.'
+      : status === 403 ? 'Google Drive non consente l’accesso alla risorsa o ha limitato le richieste.'
+      : status === 404 ? 'La risorsa Drive è assente o non accessibile con questa autorizzazione.'
+      : status === 429 || status >= 500 ? 'Google Drive è temporaneamente indisponibile o ha limitato le richieste.'
+      : status === 0 ? 'Connessione a Google Drive interrotta.' : 'Google Drive ha rifiutato l’operazione (' + status + ').');
+    this.status = status;
+    this.reason = reason;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export const isRetryableDriveError = err => [0, 408, 429].includes(err.status) || err.status >= 500 || ['rateLimitExceeded', 'userRateLimitExceeded'].includes(err.reason);
+const wait = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason); return; }
+  const cancel = () => { clearTimeout(timer); reject(signal.reason); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', cancel); resolve(); }, ms);
+  signal?.addEventListener('abort', cancel, { once: true });
+});
+
+export function createDriveClient(token, { signal, transport = fetch, sleep = wait, options = config } = {}) {
+  function url(path, query = {}) {
+    const result = new URL(path, api);
+    for (const [k, v] of Object.entries(query)) if (v !== undefined) result.searchParams.set(k, String(v));
+    if (result.origin !== 'https://www.googleapis.com') throw new Error('Endpoint Drive non autorizzato.');
+    return result;
+  }
+  async function send(path, { query, method = 'GET', body, json, headers = {}, allow = [] } = {}) {
+    let response;
+    try {
+      response = await transport(url(path, query), { method, signal, cache: 'no-store', credentials: 'omit',
+        referrerPolicy: 'no-referrer', redirect: 'error',
+        headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+        body: json === undefined ? body : JSON.stringify(json)
+      });
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      throw new DriveError(0);
+    }
+    if (response.ok || allow.includes(response.status)) return response;
+    const parsed = await response.json().catch(() => null);
+    const delay = response.headers.get('Retry-After');
+    const retryAfter = delay ? (/^\d+$/.test(delay) ? Number(delay) * 1000 : Math.max(0, Date.parse(delay) - Date.now())) : 0;
+    throw new DriveError(response.status, parsed?.error?.errors?.[0]?.reason, retryAfter || 0);
+  }
+  async function retry(work) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await work(); }
+      catch (error) {
+        if (!isRetryableDriveError(error) || attempt + 1 >= options.attempts) throw error;
+        await sleep(Math.min(60_000, Math.max(error.retryAfter, options.retryBase * 2 ** attempt * (.6 + Math.random() * .8))), signal);
+      }
+    }
+  }
+  const read = (path, query) => retry(async () => (await send(path, { query })).json());
+  const idPath = id => {
+    if (!validDriveId(id)) throw new Error('Identificativo Drive non valido.');
+    return 'files/' + id;
+  };
+  const get = id => read(idPath(id), { fields: fileFields });
+  async function confirmed(id) {
+    try { return await get(id); }
+    catch (error) { if (error.status !== 404) throw error; return null; }
+  }
+  function verify(actual, expected) {
+    if (!actual || actual.id !== expected.id || actual.trashed || actual.mimeType !== expected.mimeType ||
+      expected.parents?.some(parent => !actual.parents?.includes(parent)) ||
+      Object.entries(expected.appProperties || {}).some(([key, value]) => actual.appProperties?.[key] !== value)) {
+      throw new Error('Risorsa Drive incompatibile con l’operazione in attesa.');
+    }
+    return actual;
+  }
+  async function existingOrCreate(metadata) {
+    return retry(async () => {
+      try {
+        return verify(await (await send('files', { method: 'POST', query: { fields: fileFields }, json: metadata })).json(), metadata);
+      } catch (error) {
+        if (error.status !== 409 && !isRetryableDriveError(error)) throw error;
+        const existing = await confirmed(metadata.id);
+        if (existing) return verify(existing, metadata);
+        throw error;
+      }
+    });
+  }
+  function nextByte(response, length) {
+    const range = response.headers.get('Range');
+    const end = range && /^bytes=0-(\d+)$/.exec(range);
+    const byte = end ? Number(end[1]) + 1 : 0;
+    if (!Number.isSafeInteger(byte) || byte < 0 || byte > length) throw new Error('Intervallo di upload Drive non valido.');
+    return byte;
+  }
+  async function upload(metadata, blob, progress = () => {}) {
+    const old = await confirmed(metadata.id);
+    const check = file => {
+      const verified = verify(file, metadata);
+      if (Number(verified.size) !== blob.size) throw new Error('Dimensione del file Drive non corrispondente.');
+      return verified;
+    };
+    if (old) return check(old);
+    for (let sessionAttempt = 0; sessionAttempt < options.attempts; sessionAttempt++) {
+      let session;
+      let offset = 0;
+      let stalled = 0;
+      try {
+        const init = await retry(() => send(uploads, { query: { uploadType: 'resumable', fields: fileFields }, method: 'POST', json: metadata,
+          headers: { 'X-Upload-Content-Type': metadata.mimeType, 'X-Upload-Content-Length': String(blob.size) } }));
+        session = init.headers.get('Location');
+        if (!session) throw new Error('Google Drive non ha restituito la sessione di upload.');
+        while (offset < blob.size) {
+          const end = Math.min(blob.size, offset + options.chunk);
+          let response;
+          try {
+            response = await send(session, { method: 'PUT', body: blob.slice(offset, end, metadata.mimeType),
+              headers: { 'Content-Type': metadata.mimeType, 'Content-Range': 'bytes ' + offset + '-' + (end - 1) + '/' + blob.size },
+              allow: [308] });
+          } catch (error) {
+            if (!isRetryableDriveError(error)) throw error;
+            response = await retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308] }));
+          }
+          if (response.status !== 308) return check(await response.json());
+          const next = nextByte(response, blob.size);
+          if (next <= offset && ++stalled >= options.attempts) throw new DriveError(0);
+          if (next > offset) stalled = 0;
+          offset = next;
+          progress(offset, blob.size);
+        }
+        const complete = await confirmed(metadata.id);
+        if (complete) return check(complete);
+        throw new DriveError(0);
+      } catch (error) {
+        if (error.status !== 409 && error.status !== 404 && !isRetryableDriveError(error)) throw error;
+        const complete = await confirmed(metadata.id);
+        if (complete) return check(complete);
+        if (sessionAttempt + 1 === options.attempts) throw error;
+        await sleep(options.retryBase * 2 ** sessionAttempt, signal);
+      }
+    }
+  }
+  return {
+    about: () => read('about', { fields: 'user(emailAddress,permissionId),storageQuota(limit,usage)' }),
+    async list(query) {
+      const files = [];
+      let pageToken;
+      do {
+        const page = await read('files', { q: 'trashed=false and (' + query + ')', spaces: 'drive', pageSize: 100,
+          fields: 'nextPageToken,files(' + fileFields + ')', pageToken });
+        files.push(...(page.files || []));
+        pageToken = page.nextPageToken;
+      } while (pageToken);
+      return files;
+    },
+    get,
+    async generateId() {
+      const { ids } = await read('files/generateIds', { count: 1, space: 'drive' });
+      if (!validDriveId(ids?.[0])) throw new Error('Google Drive non ha assegnato un identificativo valido.');
+      return ids[0];
+    },
+    createFolder: metadata => existingOrCreate({ ...metadata, mimeType: folderMime }),
+    tag: (id, appProperties) => retry(async () => (await send(idPath(id), { method: 'PATCH', json: { appProperties }, query: { fields: fileFields } })).json()),
+    rename: (id, name) => retry(async () => (await send(idPath(id), { method: 'PATCH', json: { name }, query: { fields: fileFields } })).json()),
+    trash: id => retry(() => send(idPath(id), { method: 'PATCH', json: { trashed: true } })),
+    upload,
+    download: (id, maxBytes) => retry(async () => {
+      const response = await send(idPath(id), { query: { alt: 'media' } });
+      const length = response.headers.get('Content-Length');
+      if (length && Number(length) > maxBytes) throw new Error('Il file remoto supera la dimensione prevista.');
+      if (!response.body) {
+        const blob = await response.blob();
+        if (blob.size > maxBytes) throw new Error('Dimensione remota non valida.');
+        return blob;
+      }
+      // The Response retains a binary body without exposing a full ArrayBuffer.
+      const bounded = new Response(response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          maxBytes -= chunk.byteLength;
+          if (maxBytes < 0) throw new Error('Dimensione remota non valida.');
+          controller.enqueue(chunk);
+        }
+      })));
+      return bounded.blob().catch(error => {
+        if (signal?.aborted || maxBytes < 0) throw error;
+        throw new DriveError(0);
+      });
+    }),
+    async startToken() { return (await read('changes/startPageToken')).startPageToken; },
+    changes: pageToken => read('changes', { pageToken, pageSize: 100, spaces: 'drive', includeRemoved: true,
+      fields: 'nextPageToken,newStartPageToken,changes(removed,fileId,file(' + fileFields + '))' })
+  };
+}

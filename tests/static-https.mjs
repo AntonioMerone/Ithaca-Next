@@ -31,17 +31,21 @@ try {
   const checks = await page.evaluate(async () => {
     const reg = await navigator.serviceWorker.ready;
     const { version } = await import('./src/preferences.js');
+    const { config } = await import('./src/sync/config.js');
     const paths = ['manifest.webmanifest', 'vendor/noble-hashes-2.2.0/sha2.js', 'Ithaca-Next.rar', 'node_modules/playwright-core/package.json',
       'tests/browser.mjs', 'ithaca-backup-personale.json', '.git/config', 'vendor/temporaneo.tmp'];
     const statuses = await Promise.all(paths.map(async path => {
       const response = await fetch(path);
       return [response.status, response.headers.get('content-type')];
     }));
-    return { scope: reg.scope, statuses, version };
+    const cached = (await Promise.all((await caches.keys()).map(async key => (await (await caches.open(key)).keys()).map(resource => resource.url)))).flat();
+    return { scope: reg.scope, statuses, version, oauthOrigin: config.origin, cached };
   });
   assert.equal(checks.scope, server.url);
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(checks.version, version);
+  assert.equal(checks.oauthOrigin, 'https://antoniomerone.github.io');
+  assert.ok(checks.cached.every(url => url.startsWith(checks.scope)));
   assert.deepEqual(checks.statuses.map(([status]) => status), [200, 200, 404, 404, 404, 404, 404, 404]);
   assert.match(checks.statuses[0][1], /^application\/manifest\+json/);
   assert.match(checks.statuses[1][1], /^text\/javascript/);
@@ -50,6 +54,9 @@ try {
   await page.getByRole('heading', { name: 'I miei viaggi', exact: true }).waitFor();
   await page.getByRole('link', { name: 'Importa un backup', exact: true }).click();
   await page.getByRole('heading', { name: 'Backup e ripristino', exact: true }).waitFor();
+  await page.evaluate(() => { location.hash = '/settings/drive'; });
+  await page.getByRole('heading', { name: 'Google Drive e sincronizzazione', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Collega Google Drive', exact: true }).isDisabled(), true);
   console.log('Distribuzione HTTPS locale verificata (' + count + ' file): scope PWA, asset, esclusioni e avvio offline.');
 } finally {
   await browser?.close();

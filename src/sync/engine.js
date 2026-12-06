@@ -1,0 +1,308 @@
+import { newId, requireValue } from '../model.js';
+import { config } from './config.js';
+import { createDriveClient, isRetryableDriveError } from './drive-client.js';
+import { loadIdentity, requestDriveToken } from './google-auth.js';
+import { createArchive, discover, runProbe, tags, verifyRoot } from './archive.js';
+import { projectTrip } from './operations.js';
+
+const online = () => navigator.onLine !== false;
+const stopped = () => new DOMException('Sincronizzazione interrotta.', 'AbortError');
+
+export function createSyncEngine(repo, { authorize = requestDriveToken, prepare = loadIdentity, client = createDriveClient } = {}) {
+  const store = repo.sync;
+  const listeners = new Set();
+  const transfers = new Map();
+  const owner = newId();
+  let credential;
+  let controller;
+  let working;
+  let timer;
+  let expiry;
+  let retryAfter = 0;
+  let consecutiveErrors = 0;
+  let automaticPaused = false;
+  let status = { binding: null, queue: [], conflicts: [], imports: [], missing: [], authorized: false, phase: '', error: '', online: online() };
+
+  function publish(value) {
+    status = { ...status, ...value, online: online(), authorized: Boolean(credential && credential.expires > Date.now()) };
+    for (const listener of listeners) listener(status);
+  }
+  async function refresh() { publish(await store.stats()); return status; }
+  function authorizeAgain(error) {
+    credential = undefined;
+    clearTimeout(expiry);
+    controller?.abort(stopped());
+    publish({ error });
+  }
+  function authorized() {
+    requireValue(online(), 'Sei offline. Le modifiche rimangono salvate su questo dispositivo.');
+    if (!credential || credential.expires <= Date.now()) {
+      authorizeAgain('Ricollega Google Drive per sincronizzare.');
+      throw new Error('Ricollega Google Drive per sincronizzare.');
+    }
+    return credential;
+  }
+  function report(error) {
+    if (error?.name === 'AbortError') return;
+    if (error?.status === 401) authorizeAgain(error.message);
+    else {
+      const local = error?.name === 'QuotaExceededError' ? 'Spazio locale insufficiente. I dati già salvati restano disponibili.'
+        : error instanceof RangeError ? 'Memoria insufficiente durante il trasferimento. Riprova dopo aver liberato memoria.' : null;
+      publish({ error: local ?? error?.message ?? 'Sincronizzazione non riuscita.' });
+    }
+  }
+  function archive(drive, binding) { return createArchive(drive, store, binding.root, binding.account.id); }
+
+  async function pull(drive, remote, cursor, signal) {
+    async function apply(file) {
+      signal.throwIfAborted();
+      const prior = await store.operation(file.appProperties.logical);
+      if (!prior) await store.receive(await remote.readOperation(file));
+    }
+    async function scan() {
+      const since = await drive.startToken();
+      for (const file of await remote.listOperations()) await apply(file);
+      return since;
+    }
+    let token = cursor ?? await scan();
+    let recovered = false;
+    for (;;) {
+      let page;
+      try { page = await drive.changes(token); }
+      catch (error) {
+        if (error.status !== 410 && error.status !== 400 || recovered) throw error;
+        recovered = true;
+        token = await scan();
+        continue;
+      }
+      for (const change of page.changes ?? []) {
+        if (!change.removed && change.file && remote.isOperation(change.file)) await apply(change.file);
+      }
+      signal.throwIfAborted();
+      const next = page.nextPageToken ?? page.newStartPageToken;
+      requireValue(typeof next === 'string' && next, 'Google Drive non ha restituito un cursore valido.');
+      await store.update({ cursor: next });
+      if (!page.nextPageToken) return;
+      token = next;
+    }
+  }
+
+  async function fetchAsset(id, drive, binding, force = false) {
+    const local = await repo.getBlob(id);
+    if (local) return local;
+    if (transfers.has(id)) return transfers.get(id);
+    const action = (async () => {
+      const asset = await store.asset(id);
+      requireValue(asset, 'Il documento non è ancora disponibile su Google Drive.');
+      if (asset.localOnly && !force) return;
+      const estimate = await navigator.storage?.estimate?.().catch(() => null);
+      if (Number.isFinite(estimate?.quota) && Number.isFinite(estimate?.usage) && asset.size > estimate.quota - estimate.usage) {
+        throw new DOMException('Spazio locale insufficiente.', 'QuotaExceededError');
+      }
+      const blob = await archive(drive, binding).fetchAsset(asset);
+      await store.saveDownload(id, asset, blob);
+      return blob;
+    })();
+    transfers.set(id, action);
+    publish({ downloading: id });
+    try { return await action; }
+    finally { transfers.delete(id); publish({ downloading: transfers.keys().next().value }); }
+  }
+
+  async function coordinated(task) {
+    if (navigator.locks?.request) return navigator.locks.request('ithaca-next:drive', { ifAvailable: true }, lock => lock ? task() : false);
+    if (!await store.lease(owner)) return false;
+    const renew = setInterval(() => { store.lease(owner).catch(() => controller?.abort(stopped())); }, 20_000);
+    try { return await task(); }
+    finally { clearInterval(renew); await store.release(owner); }
+  }
+
+  function schedule(delay = config.interval) {
+    clearTimeout(timer);
+    if (!automaticPaused && status.binding?.enabled && status.binding.automatic && status.authorized && online()) {
+      timer = setTimeout(() => sync(false), Math.max(delay, retryAfter - Date.now()));
+    }
+  }
+
+  function sync(manual = true) {
+    if (working) return working;
+    working = coordinated(async () => {
+      const binding = await store.binding();
+      if (!binding?.enabled || !manual && (!binding.automatic || automaticPaused)) return false;
+      const session = authorized();
+      requireValue(session.account.id === binding.account.id, 'Accedi con lo stesso account associato a questo archivio.');
+      controller = new AbortController();
+      const { signal } = controller;
+      const drive = client(session.token, { signal });
+      const remote = archive(drive, binding);
+      publish({ phase: 'sync', error: '' });
+      try {
+        await verifyRoot(drive, binding.root);
+        await pull(drive, remote, binding.cursor, signal);
+        for (const item of await store.queued()) {
+          signal.throwIfAborted();
+          const op = await store.operation(item.id);
+          await store.receive(await remote.push(op), true);
+        }
+        const { waiting } = await store.stats();
+        if (waiting) throw Object.assign(new Error('Alcune operazioni Drive attendono una revisione precedente.'), { recoverable: true });
+        await store.update({ dataLast: new Date().toISOString() });
+        if (binding.downloads) {
+          let downloadError;
+          for (const id of (await store.stats()).missing) {
+            signal.throwIfAborted();
+            try { await fetchAsset(id, drive, binding); }
+            catch (error) {
+              if (error.status === 401 || signal.aborted) throw error;
+              downloadError ??= error;
+            }
+          }
+          if (downloadError) throw downloadError;
+        }
+        signal.throwIfAborted();
+        await store.update({ last: new Date().toISOString() });
+        consecutiveErrors = 0;
+        retryAfter = 0;
+        automaticPaused = false;
+        return true;
+      } finally { controller = undefined; publish({ phase: '' }); }
+    }).catch(error => {
+      report(error);
+      if (error.name !== 'AbortError' && online()) {
+        automaticPaused = !error.recoverable && !isRetryableDriveError(error);
+        retryAfter = Date.now() + Math.min(300_000, config.interval * 2 ** Math.min(5, consecutiveErrors++)) * (.8 + Math.random() * .4);
+      }
+      return false;
+    }).finally(async () => {
+      working = undefined;
+      await refresh().catch(report);
+      schedule();
+    });
+    return working;
+  }
+
+  async function connect() {
+    requireValue(online(), 'Serve una connessione Internet per autorizzare Google Drive.');
+    requireValue(!working, 'Attendi il completamento della sincronizzazione in corso.');
+    publish({ phase: 'auth', error: '', account: undefined, roots: undefined, preview: undefined, storageQuota: undefined });
+    try {
+      const token = await authorize();
+      const drive = client(token.token, {});
+      const { user, storageQuota } = await drive.about();
+      requireValue(user?.permissionId && user?.emailAddress, 'Impossibile verificare l’identità dell’account Google.');
+      const account = { id: user.permissionId, email: user.emailAddress };
+      const binding = await store.binding();
+      requireValue(!config.expectedAccount || account.email.toLowerCase() === config.expectedAccount.toLowerCase(), 'L’account autorizzato non è quello previsto per Ithaca.');
+      requireValue(!binding || binding.account.id === account.id, 'Questo dispositivo è associato a un altro account. Ricollega ' + (binding?.account.email ?? 'l’account dedicato') + '.');
+      credential = { ...token, account };
+      automaticPaused = false;
+      retryAfter = 0;
+      clearTimeout(expiry);
+      expiry = setTimeout(() => authorizeAgain('Il token Google è scaduto. Ricollega Google Drive.'), Math.max(0, token.expires - Date.now()));
+      publish({ account, storageQuota });
+      if (binding) {
+        await verifyRoot(drive, binding.root);
+        await store.update({ enabled: true });
+      } else {
+        const roots = config.rootId ? [await verifyRoot(drive, config.rootId)] : await discover(drive);
+        publish({ roots });
+      }
+      return true;
+    } catch (error) { authorizeAgain(error.message); return false; }
+    finally {
+      await refresh().catch(report);
+      publish({ phase: '' });
+      if (status.binding?.enabled && status.authorized) schedule(50);
+    }
+  }
+
+  async function preview(id) {
+    const session = authorized();
+    const drive = client(session.token, {});
+    if (id) await verifyRoot(drive, id);
+    const trips = new Map();
+    if (id) {
+      const remote = createArchive(drive, store, id, session.account.id);
+      for (const file of await remote.listOperations()) {
+        const op = await remote.readOperation(file);
+        if (!trips.has(op.tripId)) trips.set(op.tripId, []);
+        trips.get(op.tripId).push(op);
+      }
+    }
+    const details = { root: id, local: (await repo.snapshot()).trips.length,
+      remote: [...trips.values()].filter(ops => projectTrip(ops).data.trips.length).length };
+    publish({ preview: details, error: '' });
+    return details;
+  }
+  async function bind() {
+    const session = authorized();
+    requireValue(status.preview && !status.binding, 'Verifica l’anteprima del primo collegamento.');
+    requireValue(status.preview.local === (await repo.snapshot()).trips.length, 'L’archivio locale è cambiato. Aggiorna l’anteprima e conferma di nuovo.');
+    const drive = client(session.token, {});
+    const result = await coordinated(async () => {
+      let root = status.preview.root;
+      if (!root) {
+        const visible = await discover(drive);
+        requireValue(!visible.length, 'Nel frattempo è comparso un archivio ITHACA. Ricollega Google Drive per selezionarlo.');
+        root = await createArchive(drive, store, null, session.account.id).createRoot();
+      } else {
+        const folder = await verifyRoot(drive, root);
+        if (!folder.appProperties?.ithaca) await drive.tag(root, tags('archive'));
+      }
+      await store.bind({ root, account: session.account });
+      return true;
+    });
+    requireValue(result, 'Un’altra scheda sta associando l’archivio Drive.');
+    publish({ preview: null, roots: undefined });
+    await refresh();
+    return sync();
+  }
+  function awaken() { refresh().then(() => schedule(100)).catch(report); }
+  const connectivity = () => { if (!online()) controller?.abort(stopped()); publish({}); awaken(); };
+  const foreground = () => { if (document.visibilityState !== 'hidden') awaken(); };
+
+  return {
+    get current() { return status; },
+    shared(tripId) { return Boolean(status.binding && !status.imports.includes(tripId)); },
+    subscribe(fn) { listeners.add(fn); fn(status); return () => listeners.delete(fn); },
+    async start() {
+      repo.onLocalChange(awaken);
+      addEventListener('focus', awaken);
+      addEventListener('online', connectivity);
+      addEventListener('offline', connectivity);
+      document.addEventListener('visibilitychange', foreground);
+      await refresh();
+    },
+    prepare, connect, preview, bind, sync, refresh, report,
+    async settings(value) { await store.update(value); await refresh(); schedule(100); },
+    async disconnect() {
+      authorizeAgain('');
+      publish({ preview: undefined, roots: undefined, account: undefined, storageQuota: undefined });
+      await store.update({ enabled: false });
+      await refresh();
+      schedule();
+    },
+    async probe(id) { return runProbe(client(authorized().token, {}), id); },
+    async acceptImports() { await store.acceptImports(); awaken(); },
+    async resolve(conflict, variant) { await store.resolve(conflict, variant); awaken(); },
+    async download(id) {
+      const local = await repo.getBlob(id);
+      if (local) return local;
+      const session = authorized();
+      const binding = await store.binding();
+      requireValue(binding?.enabled && session.account.id === binding.account.id, 'Ricollega Google Drive per scaricare il documento.');
+      try { return await fetchAsset(id, client(session.token, {}), binding, true); }
+      catch (error) { report(error); throw error; }
+      finally { awaken(); }
+    },
+    async ensureBackup(tripId) {
+      const snapshot = await repo.snapshot();
+      for (const row of [...snapshot.files, ...snapshot.covers]) {
+        if (tripId && row.tripId !== tripId || await repo.getBlob(row.id)) continue;
+        try { await this.download(row.id); }
+        catch (error) { throw new Error('Backup incompleto: «' + (row.name ?? 'copertina') + '» non è disponibile localmente. ' + error.message); }
+      }
+    },
+    async evict(id) { await store.evict(id); await refresh(); }
+  };
+}

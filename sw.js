@@ -33,7 +33,7 @@ self.addEventListener('message', event => {
 
 self.addEventListener('fetch', event => {
   const { request } = event;
-  if (request.method !== 'GET' || !request.url.startsWith(scope)) return;
+  if (request.method !== 'GET' || !request.url.startsWith(scope) || request.headers.has('authorization')) return;
   const navigation = request.mode === 'navigate' && navigationPaths.has(new URL(request.url).pathname);
   if (!navigation && !files.has(request.url)) return;
   event.respondWith((async () => {

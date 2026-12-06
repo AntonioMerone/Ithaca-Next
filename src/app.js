@@ -11,12 +11,15 @@ import { documents, viewer } from './views/documents.js';
 import { search } from './views/search.js';
 import { settings, suggestions, backups } from './views/settings.js';
 import { setupPwa } from './pwa.js';
+import { createSyncEngine } from './sync/engine.js';
+import { driveSettings, driveIndicator } from './views/drive.js';
 
 const main = document.querySelector('#main');
 const header = document.querySelector('#header');
 const navigation = document.querySelector('#navigation');
 const message = document.querySelector('#toast');
 let repo;
+let sync;
 let snapshot;
 let currentLabel = 'I miei viaggi';
 let dirty = false;
@@ -102,7 +105,8 @@ function context(route, trip, token) {
     trip, data: trip ? tripData(snapshot, trip.id) : null,
     get snapshot() { return snapshot; },
     get route() { return router.current; },
-    repo, refresh, redraw, toast, run, active: isActive,
+    repo, sync, refresh, redraw, toast, run, active: isActive,
+    sharedDeletion: id => sync.shared(id) ? ' L’eliminazione verrà sincronizzata sugli altri dispositivi collegati.' : '',
     formError: error => new Error(storageMessage(error)),
     cleanup: fn => { if (isActive()) cleanup.push(fn); else fn(); },
     objectURL: blob => {
@@ -142,6 +146,7 @@ function routeView(ctx, parts) {
   if (parts[0] === 'new-trip' && parts.length === 1) return tripEditor(ctx);
   if (parts[0] === 'settings') {
     if (parts.length === 1) return settings(ctx);
+    if (parts[1] === 'drive' && parts.length === 2) return driveSettings(ctx);
     if (parts[1] === 'backup' && parts.length === 2) return backups(ctx);
     if (parts[1] === 'categories' && parts.length === 2) return suggestions(ctx);
   }
@@ -228,7 +233,8 @@ function render(focus = true) {
   const back = action(el('span', { class: 'back-label' }, label), () => overviewPage ? ctx.go('/') : ctx.back(fallback),
     { class: 'plain back', icon: 'arrow', ariaLabel: 'Indietro a ' + label });
   const right = trip ? [iconNav('search', 'Cerca nel viaggio', tripPath(trip.id, 'search')),
-    overviewPage && tripMenu(ctx, trip, true)] : homePage ? [iconNav('settings', 'Impostazioni', '/settings')] : [];
+    overviewPage && driveIndicator(ctx, trip.id), overviewPage && tripMenu(ctx, trip, true)]
+    : homePage ? [driveIndicator(ctx), iconNav('settings', 'Impostazioni', '/settings')] : [];
   header.replaceChildren(el('div', { class: 'header-inner' }, homePage ? brand : back,
     !homePage && el('div', { class: 'header-brand' }, brand), el('div', { class: 'header-actions' }, right)));
   main.classList.toggle('has-tabs', tab);
@@ -256,12 +262,18 @@ async function start() {
       }
     });
     repo = createRepository(db);
+    sync = createSyncEngine(repo);
     await refresh();
+    await sync.start().catch(sync.report);
     router.start();
     subscribe(() => {
       pendingChanges = true;
       if (!dirty && !busyForm?.dataset.busy && !document.querySelector('dialog[open]')) {
-        run(async () => { await refresh(); if (!dirty) redraw(); });
+        run(async () => {
+          await refresh();
+          if (router.current.path === '/settings/drive') await sync.refresh();
+          else if (!dirty && router.current.path !== '/settings/backup') redraw();
+        });
       }
     });
     addEventListener('focus', () => {

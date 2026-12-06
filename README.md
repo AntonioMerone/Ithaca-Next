@@ -1,6 +1,14 @@
-# Ithaca Next 1.0.2
+# Ithaca Next 2.0.0 — Google Drive Sync
 
 Ithaca Next organizza viaggi, informazioni, itinerari, spese e documenti in una PWA personale. L’archivio risiede in IndexedDB sul dispositivo. L’app usa HTML, CSS e JavaScript con moduli ES e funziona offline dopo la prima preparazione della cache.
+
+## Google Drive e sincronizzazione
+
+Apri **Impostazioni → Google Drive e sincronizzazione**, autorizza l’account dedicato e verifica l’anteprima del primo collegamento. Sul secondo dispositivo usa lo stesso account e seleziona il medesimo archivio ITHACA. Copertine, documenti e modifiche ai viaggi passano per Drive. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
+
+Le modifiche vengono registrate insieme al salvataggio locale e inviate quando Ithaca è aperta, online e autorizzata. Le modifiche indipendenti si integrano. Se due dispositivi modificano lo stesso campo, dal pannello Drive puoi confrontare le versioni. Le eliminazioni esplicite si propagano agli altri dispositivi. Per un allegato già sincronizzato puoi rimuovere soltanto la copia sul dispositivo dal menu del visualizzatore.
+
+Mantieni almeno un backup indipendente dell’archivio. I backup completi scaricano gli allegati mancanti prima dell’esportazione. Dopo il ripristino, i viaggi appena importati restano locali fino alla conferma nel pannello Drive. [Configurazione e collaudo di Google Drive](ITHACA_GOOGLE_DRIVE_SETUP.md)
 
 ## Novità della 1.0.2
 
@@ -29,6 +37,7 @@ Il database `ithaca-next`, le preferenze `ithaca-next:*`, il manifest e le cache
 | `sw.js`, `sw-assets.js` | Cache offline per scope, aggiornamento su richiesta |
 | `src/app.js`, `src/router.js`, `src/ui.js` | Avvio, navigazione hash, transizioni e componenti |
 | `src/db.js`, `src/model.js` | Schema, migrazioni, transazioni e vincoli |
+| `src/sync/` | OAuth, API Drive, coda transazionale, riconciliazione e trasferimenti |
 | `src/dates.js`, `src/money.js`, `src/projections.js` | Date civili, fusi espliciti, valute e viste derivate |
 | `src/views/` | Schermate e azioni dell’applicazione |
 | `src/files.js`, `src/backup.js`, `src/zip-index.js`, `src/legacy.js` | Allegati, convalida ZIP e adattatore JSON storico |
@@ -62,7 +71,7 @@ npm.cmd ci
 npm.cmd run test:browser
 ```
 
-Il collaudo browser usa Edge installato e un profilo temporaneo. Per un altro canale Chromium compatibile, imposta la variabile `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici. La prova di aggiornamento serve il commit `586f226` della 1.0.1 dalla cronologia Git, poi passa alla 1.0.2 sullo stesso indirizzo. Per la verifica HTTPS locale, con OpenSSL disponibile nel PATH oppure indicato da `ITHACA_OPENSSL`, esegui `npm.cmd run test:static`. Il [report finale](ITHACA_NEXT_REPORT.md) riporta gli esiti e i controlli previsti sull’iPhone fisico.
+Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. La prova di aggiornamento serve il commit `19555ad` della 1.0.2, poi passa alla 2.0.0 sullo stesso indirizzo. Per la verifica HTTPS locale, con OpenSSL nel PATH oppure indicato da `ITHACA_OPENSSL`, esegui `npm.cmd run test:static`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
 
 ## Commit e push
 
@@ -72,11 +81,12 @@ Da PowerShell, nella cartella del progetto, aggiungi esplicitamente i file del p
 $ithacaRepo = (Get-Location).Path
 function Invoke-IthacaGit { & git -c "safe.directory=$ithacaRepo" -C $ithacaRepo @args }
 Invoke-IthacaGit status --short --branch
-Invoke-IthacaGit add -- .gitignore README.md ITHACA_NEXT_REPORT.md index.html manifest.webmanifest sw.js sw-assets.js package.json package-lock.json assets src vendor tests screenshots
+Invoke-IthacaGit add -- README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html sw.js sw-assets.js package.json package-lock.json src tests screenshots/12-google-drive-impostazioni.png screenshots/13-google-drive-indicatore.png
 Invoke-IthacaGit diff --cached --name-status
-Invoke-IthacaGit commit -m "Release Ithaca Next 1.0.2"
+Invoke-IthacaGit diff --cached --check
+Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.0 - Google Drive Sync"
 Invoke-IthacaGit remote get-url origin
-Invoke-IthacaGit push
+Invoke-IthacaGit push origin Main
 ```
 
 Il ramo locale `Main` segue `origin/Main`. Il push usa il remoto e l’upstream già configurati.
@@ -84,5 +94,5 @@ Il ramo locale `Main` segue `origin/Main`. Il push usa il remoto e l’upstream 
 ## Pubblicazione statica HTTPS
 
 1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le sole risorse pubbliche e le licenze in `dist/ithaca-next/`. Backup, archivi personali, `node_modules`, file temporanei, test e screenshot restano fuori dalla cartella pubblica.
-2. Pubblica il contenuto di `dist/ithaca-next/` sullo stesso hosting, origine e percorso HTTPS della 1.0.1, con `index.html`, `sw.js` e `manifest.webmanifest` allo stesso livello. Mantieni i MIME corretti per JavaScript, manifest e WebAssembly e la rivalidazione di `sw.js` e `sw-assets.js`.
-3. Riapri l’indirizzo abituale, accetta l’aggiornamento della PWA quando è pronto e verifica **Impostazioni**, l’archivio esistente e la riapertura offline.
+2. In **Settings → Pages**, verifica la sorgente già configurata per il progetto e mantieni lo stesso percorso pubblico. Se il sito usa **Deploy from a branch** con `Main` e `/(root)`, il push attiva la pubblicazione. Quella modalità pubblica anche documentazione e test versionati. Per pubblicare soltanto la selezione verificata in `dist/ithaca-next/`, usa quel contenuto come radice dell’artefatto Pages, conservando l’URL del progetto. [Sorgenti GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+3. Riapri l’indirizzo abituale, accetta l’aggiornamento quando è pronto e verifica versione, viaggi esistenti e riapertura offline. Conferma l’origine Google Cloud `https://antoniomerone.github.io` e completa il collaudo sintetico prima di collegare l’archivio personale. [Origini OAuth e popup](https://developers.google.com/identity/oauth2/web/guides/get-google-api-clientid)

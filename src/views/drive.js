@@ -1,0 +1,153 @@
+import { validDriveId } from '../sync/drive-client.js';
+import { el, icon, nav, title, sectionTitle, muted, action, toolbar, check, input, field, dialog, confirmAction, countLabel, humanSize } from '../ui.js';
+
+const place = '/settings/drive';
+const stores = { trips: 'Viaggio', categories: 'Categoria', items: 'Informazione', notes: 'Nota', days: 'Giornata', files: 'Documento', covers: 'Copertina' };
+const fields = { name: 'nome', title: 'titolo', text: 'testo', notes: 'note', color: 'colore', place: 'luogo', cost: 'spesa', startDate: 'partenza', endDate: 'ritorno', '$asset': 'originale' };
+
+function label(status, tripId) {
+  if (!status.binding?.enabled) return 'Sincronizzazione disattivata';
+  if (!status.online) return 'Offline · modifiche salvate sul dispositivo';
+  if (!status.authorized) return 'Ricollega Google Drive';
+  if (status.phase === 'sync') return 'Sincronizzazione in corso';
+  if (status.error) return 'Google Drive · verifica necessaria';
+  if (status.conflicts.some(row => !tripId || row.tripId === tripId)) return 'Modifiche da riconciliare';
+  if (status.queue.some(row => !tripId || row.tripId === tripId)) return 'Modifiche in attesa';
+  if (status.binding.dataLast) return 'Informazioni sincronizzate';
+  return 'Prima sincronizzazione in attesa';
+}
+
+export function driveIndicator(ctx, tripId) {
+  const link = nav(null, place, { class: 'button icon-button', icon: 'cloud' });
+  ctx.cleanup(ctx.sync.subscribe(status => {
+    link.hidden = !status.binding || Boolean(tripId && status.imports.includes(tripId));
+    const text = label(status, tripId);
+    link.title = text;
+    link.setAttribute('aria-label', text);
+    const symbol = text === 'Informazioni sincronizzate' ? 'cloudCheck' : status.phase === 'sync' ? 'refresh'
+      : status.error || text === 'Modifiche da riconciliare' ? 'warning' : !status.online || text === 'Modifiche in attesa' ? 'clock' : 'cloud';
+    if (link.dataset.symbol !== symbol) { link.replaceChildren(icon(symbol, 19)); link.dataset.symbol = symbol; }
+  }));
+  return link;
+}
+
+function valueText(value) {
+  if (value === null) return 'Eliminazione';
+  if (value === undefined || value === '') return 'Vuoto';
+  if (typeof value !== 'object') return String(value);
+  if (value.sha && value.size) return humanSize(value.size) + ' · SHA-256 ' + value.sha;
+  return value.name || value.title || value.text || value.date || JSON.stringify(value, null, 2);
+}
+
+function resolve(ctx, conflict) {
+  const [store] = conflict.key.split('/');
+  const heading = stores[store] + (fields[conflict.field] ? ' · ' + fields[conflict.field] : '');
+  const box = dialog('Scegli una versione', el('div', { class: 'stack' }, muted(heading),
+    conflict.variants.map(({ value }, index) => el('div', { class: 'panel section-panel' },
+      el('pre', { class: 'legacy-data' }, valueText(value)),
+      action(value === null ? 'Conferma eliminazione' : 'Usa questa versione', () => ctx.run(async () => {
+        await ctx.sync.resolve(conflict, index);
+        box.close();
+        ctx.toast('Scelta salvata.');
+      }))))));
+}
+
+export function driveSettings(ctx) {
+  const sync = ctx.sync;
+  const connection = el('div', { class: 'stack small-gap' });
+  const controls = el('div', { class: 'stack small-gap' });
+  const chooser = el('div', { class: 'stack small-gap' });
+  const reconciliation = el('div', { class: 'stack small-gap' });
+  const probeDetails = el('details', { class: 'panel section-panel' }, el('summary', {}, 'Collaudo Drive con dati sintetici'));
+  const probeId = input('probe-id', '', { maxlength: 160, autocomplete: 'off' });
+  const probeResult = el('p', { class: 'muted', role: 'status' });
+  const specifiedId = input('archive-id', '', { maxlength: 160, autocomplete: 'off' });
+  let identityReady = false;
+  let working = false;
+  let readyError = '';
+  const run = async task => {
+    if (working) return;
+    working = true;
+    draw();
+    try { await task(); }
+    catch (error) { sync.report(error); }
+    finally { working = false; if (ctx.active()) draw(); }
+  };
+  function prepare() {
+    sync.prepare().then(() => { identityReady = true; readyError = ''; }).catch(error => { readyError = error.message; })
+      .finally(() => { if (ctx.active()) draw(); });
+  }
+  function authenticate() {
+    if (identityReady) return run(async () => {
+      if (await sync.connect() && !sync.current.binding && sync.current.roots?.length === 1) {
+        await sync.preview(sync.current.roots[0].id);
+      }
+    });
+    prepare();
+  }
+  const probe = (readOnly = false) => run(async () => {
+    const id = probeId.value.trim();
+    if (readOnly && !validDriveId(id)) throw new Error('Inserisci l’identificativo della cartella di collaudo.');
+    probeId.value = await sync.probe(readOnly ? id : undefined);
+    probeResult.textContent = 'File sintetici verificati su Drive. Identificativo della cartella: ' + probeId.value;
+  });
+  probeDetails.append(muted('La prova usa una cartella separata dai tuoi viaggi. Per la seconda sessione, copia l’identificativo qui sotto.'),
+    field('Identificativo cartella di collaudo', probeId), toolbar(action('Crea e verifica la prova', () => probe()),
+      action('Verifica la prova esistente', () => probe(true))), probeResult);
+
+  function draw(status = sync.current) {
+    const { binding, authorized, roots, preview, error, online, phase, queue, storageQuota, conflicts, missing, imports } = status;
+    connection.replaceChildren(
+      el('p', { role: 'status' }, binding ? label(status) : authorized ? 'Account verificato · scegli un archivio' : 'Google Drive scollegato'),
+      (binding?.account || status.account) ? muted((binding?.account ?? status.account).email) : '',
+      binding?.last ? muted('Ultima sincronizzazione riuscita · ' + new Date(binding.last).toLocaleString('it-IT')) : '',
+      binding?.dataLast && (!binding.last || binding.last < binding.dataLast) ? muted('Ultimo scambio di informazioni · ' + new Date(binding.dataLast).toLocaleString('it-IT')) : '',
+      binding ? muted(countLabel(queue.length, 'modifica in attesa', 'modifiche in attesa') + ' · ' + countLabel(missing.length, 'allegato da scaricare', 'allegati da scaricare')) : '',
+      status.downloading ? muted('Download di un allegato in corso…') : '',
+      storageQuota?.limit ? muted('Spazio Drive disponibile · ' + humanSize(Math.max(0, Number(storageQuota.limit) - Number(storageQuota.usage || 0)))) : '',
+      error || readyError ? el('p', { role: 'alert', class: 'file-warning' }, error || readyError) : '');
+    const disabled = working || Boolean(phase);
+    controls.replaceChildren(toolbar(
+      (!authorized || binding && !binding.enabled) && action(binding ? 'Ricollega Google Drive' : 'Collega Google Drive', authenticate,
+        { class: 'primary', disabled: disabled || !online, icon: 'cloud' }),
+      binding?.enabled && authorized && action('Sincronizza adesso', () => run(() => sync.sync()), { class: 'primary', disabled: disabled || !online }),
+      binding && el('a', { class: 'button secondary', href: 'https://drive.google.com/drive/folders/' + binding.root,
+        target: '_blank', rel: 'noopener noreferrer' }, 'Apri archivio su Google Drive'),
+      (binding?.enabled || authorized) && action('Scollega Google Drive', () => run(() => sync.disconnect()), { disabled })),
+    binding ? check('Sincronizzazione automatica', 'sync-auto', binding.automatic, event => run(() => sync.settings({ automatic: event.target.checked }))) : '',
+    binding ? check('Download automatico dei documenti', 'sync-download', binding.downloads, event => run(() => sync.settings({ downloads: event.target.checked }))) : '');
+    chooser.replaceChildren();
+    if (authorized && !binding && roots) {
+      if (roots.length > 1) chooser.append(muted('Google Drive contiene più archivi ITHACA. Scegli quale collegare.'));
+      for (const root of roots) chooser.append(toolbar(action('Verifica ' + root.name + ' (' + root.id + ')', () => run(() => sync.preview(root.id)), { disabled })));
+      if (!roots.length) chooser.append(muted('Nessun archivio ITHACA visibile con questa autorizzazione. Se ne hai già uno, prova a indicarlo prima di crearne un altro.'),
+        toolbar(action('Prepara nuovo archivio ITHACA', () => run(() => sync.preview(null)), { disabled })));
+      chooser.append(field('Identificativo archivio ITHACA esistente', specifiedId), toolbar(action('Verifica cartella', () => run(async () => {
+        const id = specifiedId.value.trim();
+        if (!validDriveId(id)) throw new Error('Inserisci l’identificativo della cartella ITHACA.');
+        await sync.preview(id);
+      }), { disabled })));
+      if (preview) chooser.append(el('div', { class: 'panel section-panel' }, sectionTitle('Prima sincronizzazione'),
+        muted(countLabel(preview.local, 'viaggio locale', 'viaggi locali') + ' · ' + countLabel(preview.remote, 'viaggio su Drive', 'viaggi su Drive')),
+        muted('Conserva un backup prima di condividere l’archivio. I viaggi con lo stesso identificativo vengono riconciliati.'),
+        toolbar(nav('Backup e ripristino', '/settings/backup'), action(preview.root ? 'Collega archivio' : 'Crea e collega archivio',
+          () => run(() => sync.bind()), { class: 'primary', disabled }))));
+    }
+    reconciliation.replaceChildren();
+    if (imports.length) reconciliation.append(muted(countLabel(imports.length, 'viaggio importato', 'viaggi importati') + ' in attesa di conferma.'),
+      toolbar(action('Includi i viaggi importati', () => run(async () => {
+        if (await confirmAction('Condividere i viaggi importati?', 'I viaggi importati verranno aggiunti all’archivio ITHACA collegato.', 'Includi viaggi', false)) await sync.acceptImports();
+      }))));
+    if (conflicts.length) reconciliation.append(sectionTitle('Modifiche da riconciliare'), ...conflicts.map(conflict => {
+      const trip = status.trips?.find(row => row.id === conflict.tripId);
+      const kind = stores[conflict.key.split('/')[0]];
+      return toolbar(action('Confronta ' + kind.toLowerCase() + (trip ? ' · ' + trip.name : ''), () => resolve(ctx, conflict)));
+    }));
+    probeDetails.hidden = !authorized;
+  }
+  ctx.cleanup(sync.subscribe(draw));
+  sync.refresh().catch(sync.report);
+  if (navigator.onLine) prepare();
+  return ['Google Drive e sincronizzazione', el('div', { class: 'stack narrow' }, title('Google Drive e sincronizzazione'),
+    el('section', { class: 'panel section-panel' }, connection, controls, chooser), reconciliation, probeDetails)];
+}
