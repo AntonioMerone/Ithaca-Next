@@ -1,5 +1,4 @@
 import { requireValue } from '../model.js';
-import { fingerprint, fingerprintHex } from '../zip-write.js';
 import { config } from './config.js';
 import { folderMime, property, quote, validDriveId } from './drive-client.js';
 import { validateOperation } from './operations.js';
@@ -12,6 +11,7 @@ const marked = (file, values) => !file.trashed && Object.entries(values).every((
 const json = value => new Blob([JSON.stringify(value)], { type: 'application/json' });
 
 export async function digestBlob(blob) {
+  const { fingerprint, fingerprintHex } = await import('../zip-write.js');
   const hash = fingerprint();
   for (let offset = 0; offset < blob.size; offset += config.chunk) {
     hash.update(new Uint8Array(await blob.slice(offset, offset + config.chunk).arrayBuffer()));

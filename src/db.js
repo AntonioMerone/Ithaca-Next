@@ -42,11 +42,14 @@ export function upgradeSchema(db, tx, oldVersion, newVersion = schemaVersion) {
   }
 }
 
-export function openDatabase({ blocked, versionChanged } = {}) {
+export function openDatabase({ blocked, upgrading, versionChanged } = {}) {
   return new Promise((resolve, reject) => {
     if (!globalThis.indexedDB) { reject(new Error('IndexedDB non è disponibile in questo browser.')); return; }
     const request = indexedDB.open(databaseName, schemaVersion);
-    request.onupgradeneeded = event => upgradeSchema(request.result, request.transaction, event.oldVersion, event.newVersion);
+    request.onupgradeneeded = event => {
+      upgrading?.(event.oldVersion, event.newVersion);
+      upgradeSchema(request.result, request.transaction, event.oldVersion, event.newVersion);
+    };
     request.onblocked = () => blocked?.();
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {

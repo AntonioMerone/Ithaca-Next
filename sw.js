@@ -16,6 +16,7 @@ self.addEventListener('install', event => event.waitUntil((async () => {
       await cache.addAll(list.slice(start, start + 24).map(url => new Request(url, { cache: 'reload' })));
     }
   } catch (error) {
+    console.warn('[Ithaca PWA] Precache non riuscita', ITHACA_BUILD, error?.name, error?.message);
     await caches.delete(cacheName);
     throw error;
   }

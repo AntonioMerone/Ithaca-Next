@@ -1145,6 +1145,70 @@ test('Edge · Drive simulato, due archivi indipendenti, offline, conflitti, orig
   } finally { await Promise.all([first.context.close(), second.context.close()]); }
 });
 
+test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services non disponibile', { timeout: 40_000 }, async () => {
+  const { context, page, errors } = await setup(390);
+  let googleRequests = 0;
+  try {
+    await context.addInitScript(() => {
+      const get = IDBObjectStore.prototype.get;
+      window.stalledDriveReads = 0;
+      IDBObjectStore.prototype.get = function (key) {
+        const request = get.call(this, key);
+        if (this.name === 'syncState' && this.transaction.mode === 'readonly' && key === 'binding') {
+          window.stalledDriveReads++;
+          Object.defineProperty(request, 'onsuccess', { set() {} });
+        }
+        return request;
+      };
+    });
+    await context.route('https://accounts.google.com/**', route => { googleRequests++; return route.abort(); });
+    await page.goto(server.url);
+    await heading(page, 'I miei viaggi');
+    await page.waitForFunction(() => window.stalledDriveReads > 0);
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'ready');
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-sync-startup'), 'starting');
+    assert.equal(googleRequests, 0);
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    await page.evaluate(() => { location.hash = '/settings/drive'; });
+    await heading(page, 'Google Drive e sincronizzazione');
+    await page.getByRole('alert').getByText(/Google Identity Services non disponibile/).waitFor(waitOptions);
+    assert.equal(googleRequests, 1);
+    await page.evaluate(() => { location.hash = '/'; });
+    await heading(page, 'I miei viaggi');
+    await addTrip(page, 'Viaggio conservato senza Drive');
+    await context.setOffline(true);
+    await page.reload();
+    await heading(page, 'Viaggio conservato senza Drive');
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'ready');
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-sync-startup'), 'starting');
+    assert.equal((await repositoryState(page)).trips[0].name, 'Viaggio conservato senza Drive');
+    assert.equal(googleRequests, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Edge · Diagnostica per un modulo assente e compatibilità della shell 2.0.0', { timeout: 30_000 }, async () => {
+  const { context, page, errors } = await setup(390);
+  try {
+    const root = new URL('../', import.meta.url);
+    const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
+    const previousHtml = execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'show', 'afe661a:index.html'], { cwd: gitRoot });
+    await page.route(server.url, route => route.fulfill({ contentType: 'text/html', body: previousHtml }));
+    const moduleUrl = new URL('./src/application.js', server.url).href;
+    await page.route(moduleUrl, route => route.fulfill({ status: 404, contentType: 'text/html', body: 'Modulo non pubblicato' }));
+    const warning = page.waitForEvent('console', { predicate: msg => msg.type() === 'warning' && /Avvio non riuscito modules/.test(msg.text()) });
+    await page.goto(server.url);
+    await page.getByText('Ithaca non riesce a completare il caricamento.', { exact: false }).waitFor(waitOptions);
+    await warning;
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'failed');
+    await page.unroute(moduleUrl);
+    await button(page, 'Ricarica Ithaca').click();
+    await heading(page, 'I miei viaggi');
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'ready');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e asset ufficiali offline', { timeout: 75_000 }, async () => {
   const root = new URL('../', import.meta.url);
   const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
@@ -1152,7 +1216,7 @@ test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e a
   const archive = unzipSync(execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'archive', '--format=zip', baseline,
     'src', 'assets', 'vendor', 'index.html', 'manifest.webmanifest', 'sw.js', 'sw-assets.js'], { cwd: gitRoot, maxBuffer: 20 * 1024 * 1024 }));
   let latest = false;
-  const release = await serve({ readAsset: async path => latest ? readFile(new URL(path, root)) : Buffer.from(archive[path]) });
+  const release = await serve({ mount: '/Ithaca-Next/', readAsset: async path => latest ? readFile(new URL(path, root)) : Buffer.from(archive[path]) });
   const { context, page, errors } = await setup(390);
   try {
     await page.goto(release.url);
@@ -1190,12 +1254,23 @@ test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e a
     assert.ok(beforeSettings.rotation > 0);
     assert.ok(Object.values(before).every(rows => rows.length > 0));
     const manifestBefore = await page.evaluate(async () => (await fetch('./manifest.webmanifest')).json());
+    const blocker = await context.newPage();
+    await blocker.goto(release.url);
+    await heading(blocker, 'I miei viaggi');
+    await blocker.evaluate(() => new Promise((resolve, reject) => {
+      const request = indexedDB.open('ithaca-next', 2);
+      request.onsuccess = () => { window.upgradeBlocker = request.result; resolve(); };
+      request.onerror = () => reject(request.error);
+    }));
     latest = true;
     await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
     await button(page, 'Aggiorna').waitFor(waitOptions);
     await Promise.all([page.waitForEvent('load', { timeout: 20_000 }), button(page, 'Aggiorna').click()]);
+    await page.getByText('Chiudi le altre schede di Ithaca Next per completare l’aggiornamento dell’archivio.').waitFor(waitOptions);
+    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'blocked');
+    await blocker.close();
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '2.0.0');
+    assert.equal(await versionShown(), '2.0.1');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');

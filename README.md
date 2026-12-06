@@ -1,6 +1,8 @@
-# Ithaca Next 2.0.0 — Google Drive Sync
+# Ithaca Next 2.0.1 — Correzione di avvio su GitHub Pages
 
 Ithaca Next organizza viaggi, informazioni, itinerari, spese e documenti in una PWA personale. L’archivio risiede in IndexedDB sul dispositivo. L’app usa HTML, CSS e JavaScript con moduli ES e funziona offline dopo la prima preparazione della cache.
+
+La 2.0.1 ripristina la pubblicazione delle dipendenze SHA-256 che GitHub Pages escludeva durante l’elaborazione Jekyll. L’interfaccia locale si apre appena IndexedDB è pronto. Il controllo dello stato Drive prosegue separatamente. L’aggiornamento riutilizza l’archivio esistente sullo stesso indirizzo.
 
 ## Google Drive e sincronizzazione
 
@@ -35,7 +37,7 @@ Il database `ithaca-next`, le preferenze `ithaca-next:*`, il manifest e le cache
 |---|---|
 | `index.html`, `assets/`, `manifest.webmanifest` | Shell, design system, icone e manifest |
 | `sw.js`, `sw-assets.js` | Cache offline per scope, aggiornamento su richiesta |
-| `src/app.js`, `src/router.js`, `src/ui.js` | Avvio, navigazione hash, transizioni e componenti |
+| `src/app.js`, `src/application.js`, `src/router.js`, `src/ui.js` | Avvio e diagnostica, interfaccia locale, navigazione hash e componenti |
 | `src/db.js`, `src/model.js` | Schema, migrazioni, transazioni e vincoli |
 | `src/sync/` | OAuth, API Drive, coda transazionale, riconciliazione e trasferimenti |
 | `src/dates.js`, `src/money.js`, `src/projections.js` | Date civili, fusi espliciti, valute e viste derivate |
@@ -71,7 +73,7 @@ npm.cmd ci
 npm.cmd run test:browser
 ```
 
-Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. La prova di aggiornamento serve il commit `19555ad` della 1.0.2, poi passa alla 2.0.0 sullo stesso indirizzo. Per la verifica HTTPS locale, con OpenSSL nel PATH oppure indicato da `ITHACA_OPENSSL`, esegui `npm.cmd run test:static`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
+Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. La prova di aggiornamento serve il commit `19555ad` della 1.0.2, poi passa alla 2.0.1 sullo stesso indirizzo e verifica anche la ripresa della migrazione dopo la chiusura di un’altra scheda. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build su HTTPS al percorso `/Ithaca-Next/`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
 
 ## Commit e push
 
@@ -81,10 +83,10 @@ Da PowerShell, nella cartella del progetto, aggiungi esplicitamente i file del p
 $ithacaRepo = (Get-Location).Path
 function Invoke-IthacaGit { & git -c "safe.directory=$ithacaRepo" -C $ithacaRepo @args }
 Invoke-IthacaGit status --short --branch
-Invoke-IthacaGit add -- README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html sw.js sw-assets.js package.json package-lock.json src tests screenshots/12-google-drive-impostazioni.png screenshots/13-google-drive-indicatore.png
+Invoke-IthacaGit add -- .nojekyll README.md ITHACA_NEXT_REPORT.md index.html sw.js sw-assets.js package.json package-lock.json src tests
 Invoke-IthacaGit diff --cached --name-status
 Invoke-IthacaGit diff --cached --check
-Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.0 - Google Drive Sync"
+Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.1 - Fix GitHub Pages startup"
 Invoke-IthacaGit remote get-url origin
 Invoke-IthacaGit push origin Main
 ```
@@ -93,6 +95,14 @@ Il ramo locale `Main` segue `origin/Main`. Il push usa il remoto e l’upstream 
 
 ## Pubblicazione statica HTTPS
 
-1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le sole risorse pubbliche e le licenze in `dist/ithaca-next/`. Backup, archivi personali, `node_modules`, file temporanei, test e screenshot restano fuori dalla cartella pubblica.
-2. In **Settings → Pages**, verifica la sorgente già configurata per il progetto e mantieni lo stesso percorso pubblico. Se il sito usa **Deploy from a branch** con `Main` e `/(root)`, il push attiva la pubblicazione. Quella modalità pubblica anche documentazione e test versionati. Per pubblicare soltanto la selezione verificata in `dist/ithaca-next/`, usa quel contenuto come radice dell’artefatto Pages, conservando l’URL del progetto. [Sorgenti GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
-3. Riapri l’indirizzo abituale, accetta l’aggiornamento quando è pronto e verifica versione, viaggi esistenti e riapertura offline. Conferma l’origine Google Cloud `https://antoniomerone.github.io` e completa il collaudo sintetico prima di collegare l’archivio personale. [Origini OAuth e popup](https://developers.google.com/identity/oauth2/web/guides/get-google-api-clientid)
+1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le risorse pubbliche, le licenze e `.nojekyll` in `dist/ithaca-next/`. Backup, archivi personali, `node_modules`, file temporanei, test e screenshot restano fuori da questo artefatto.
+2. In **Settings → Pages**, mantieni la sorgente già configurata e il percorso pubblico `/Ithaca-Next/`. Se usi **Deploy from a branch** con `Main` e `/(root)`, verifica che `.nojekyll` sia incluso nel commit alla radice. Il push attiva la pubblicazione. Se pubblichi l’artefatto `dist/ithaca-next/`, includi anche lì `.nojekyll`. [Sorgenti GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+3. Attendi il completamento del deploy. Verifica che i due moduli SHA-256 rispondano con HTTP 200 e un tipo MIME JavaScript. Riapri [Ithaca Next](https://antoniomerone.github.io/Ithaca-Next/), accetta l’aggiornamento quando compare e controlla **Impostazioni**, i viaggi esistenti e la riapertura offline.
+
+```powershell
+$ithacaSite = [uri]'https://antoniomerone.github.io/Ithaca-Next/'
+foreach ($path in @('vendor/noble-hashes-2.2.0/_md.js', 'vendor/noble-hashes-2.2.0/_u64.js')) {
+    $files = Invoke-WebRequest -Method Head -Uri ([uri]::new($ithacaSite, $path))
+    "$($files.StatusCode) $($files.Headers['Content-Type']) $path"
+}
+```

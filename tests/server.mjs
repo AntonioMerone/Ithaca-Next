@@ -5,7 +5,7 @@ import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const mount = '/ithaca-next/';
+const defaultMount = '/ithaca-next/';
 const visible = /^(?:index\.html|manifest\.webmanifest|sw\.js|sw-assets\.js|(?:src|vendor|assets)\/[a-zA-Z0-9_./-]+)$/;
 const mime = {
   '.html': 'text/html;charset=utf-8', '.js': 'text/javascript;charset=utf-8', '.mjs': 'text/javascript;charset=utf-8',
@@ -13,11 +13,11 @@ const mime = {
   '.wasm': 'application/wasm', '.ttf': 'font/ttf', '.woff2': 'font/woff2'
 };
 
-export async function serve({ port = 0, build = () => '', directory = root, tls, readAsset = path => readFile(resolve(directory, path)) } = {}) {
+export async function serve({ port = 0, mount = defaultMount, build = () => '', directory = root, tls, readAsset = path => readFile(resolve(directory, path)) } = {}) {
   const handler = async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
-      if (pathname === '/' || pathname === '/ithaca-next') { res.writeHead(302, { Location: mount }).end(); return; }
+      if (pathname === '/' || pathname === mount.slice(0, -1)) { res.writeHead(302, { Location: mount }).end(); return; }
       const path = decodeURIComponent(pathname.slice(mount.length)) || 'index.html';
       if (!pathname.startsWith(mount) || !visible.test(path) || path.split('/').includes('..') || !['GET', 'HEAD'].includes(req.method)) {
         res.writeHead(404).end('Pagina non trovata'); return;

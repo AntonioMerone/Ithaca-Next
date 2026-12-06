@@ -1,4 +1,27 @@
-# Report di consegna Ithaca Next 2.0.0 — Google Drive Sync
+# Report di consegna Ithaca Next 2.0.1
+
+## Guasto riprodotto su GitHub Pages
+
+In un profilo Edge temporaneo, [l’URL di produzione](https://antoniomerone.github.io/Ithaca-Next/) mostrava ancora «Apertura di Ithaca…». `index.html`, `src/app.js`, `sw.js` e `sw-assets.js` corrispondevano alla build pubblicata dal commit `afe661a`. Le richieste ai moduli `vendor/noble-hashes-2.2.0/_md.js` e `vendor/noble-hashes-2.2.0/_u64.js` restituivano HTTP 404. Il nuovo import statico per gli allegati Drive rendeva i due file necessari alla valutazione del modulo d’ingresso. In quel profilo l’esecuzione si fermava prima di aprire IndexedDB, inizializzare Drive, richiedere OAuth o registrare il service worker. Entrambi i file mancanti figuravano anche nella precache e avrebbero impedito la preparazione offline della nuova release. L’esclusione dei nomi che iniziano per `_` corrisponde al comportamento predefinito di Jekyll. [Regole di Jekyll](https://jekyllrb.com/docs/structure/) · [Distribuzione statica di GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+
+Il confronto SHA-256 ha incluso le 234 voci di precache e i due script del service worker. Tutte le 234 risposte HTTP 200 coincidevano con i byte del commit. Le sole due differenze erano i 404 dei moduli sopra indicati.
+
+## Correzione 2.0.1
+
+- `.nojekyll` è presente sia alla radice del repository sia nell’artefatto. Il caricamento SHA-256 dall’integrazione Drive è differito fino al trasferimento di un allegato.
+- L’entry point `src/app.js` resta stabile anche quando il browser ha ancora l’HTML della 2.0.0. Registra le fasi dei moduli, di IndexedDB e dell’interfaccia. Un errore di caricamento mostra un messaggio e il comando di ricarica. Se l’attesa si prolunga, la diagnostica indica la fase corrente.
+- Il router apre l’interfaccia dopo la lettura locale. La lettura dello stato Sync inizia successivamente. Google Identity Services viene richiesto dalla schermata Drive come prima. L’aggiornamento mantiene origine, manifest, scope, schema 3 e archivio IndexedDB esistente.
+- Le verifiche mirate coprono un archivio vuoto, una lettura Sync sospesa, Google Identity Services indisponibile, riapertura offline con un viaggio persistito e compatibilità della shell 2.0.0. Il collaudo HTTPS locale usa `/Ithaca-Next/` e verifica i due file SHA-256, l’inclusione nella cache e l’hash di un campione calcolato offline.
+
+In una prova separata, un profilo Edge ha aperto l’URL esatto di produzione con le richieste intercettate e servite dall’artefatto locale 2.0.1. La homepage si è aperta anche simulando la stessa esclusione dei due moduli SHA-256. Questa prova verifica i percorsi e l’indipendenza dell’avvio locale. La verifica della 2.0.1 servita da GitHub Pages resta da effettuare dopo la pubblicazione.
+
+## Esito delle regressioni 2.0.1
+
+- `npm test` ha superato **14 prove su 14**. `npm run test:browser` ha superato **20 prove su 20** in Edge, compreso Drive simulato in due profili indipendenti.
+- L’aggiornamento dalla build 1.0.2 ha mostrato il messaggio previsto quando un’altra scheda teneva aperto IndexedDB. Dopo la sua chiusura, lo schema è passato da 2 a 3. Record, impronte dei Blob, preferenze, manifest e icone sono stati verificati con riapertura offline.
+- `npm run test:static` ha superato il collaudo HTTPS su `/Ithaca-Next/`. L’artefatto `dist/ithaca-next/` contiene 251 file e la precache comprende 235 risorse. I file dell’artefatto corrispondono ai sorgenti.
+
+## Cronologia della versione 2.0.0 — Google Drive Sync
 
 ## Sincronizzazione e archivio locale
 

@@ -24,7 +24,7 @@ export async function stageStatic() {
   if (!Array.isArray(paths) || !paths.every(path => typeof path === 'string' && path.startsWith('./') && served.test(path.slice(2)))) {
     throw new Error('La precache contiene un percorso estraneo alla distribuzione statica.');
   }
-  const allowed = new Set(['sw.js', 'sw-assets.js', ...paths.map(path => path.slice(2))]);
+  const allowed = new Set(['.nojekyll', 'sw.js', 'sw-assets.js', ...paths.map(path => path.slice(2))]);
   const vendor = await readdir(resolve(root, 'vendor'), { withFileTypes: true, recursive: true });
   for (const file of vendor) {
     if (file.isFile() && license.test(file.name)) allowed.add(relative(root, resolve(file.parentPath, file.name)).split(sep).join('/'));
