@@ -1,4 +1,4 @@
-import { inspectFile, allowedMimes, mimeForName, limits, requireValue } from './model.js';
+import { binaryMime, validMime, limits, requireValue } from './model.js';
 
 export async function assertStorage(size) {
   let estimate;
@@ -10,17 +10,27 @@ export async function assertStorage(size) {
 }
 
 export async function prepareFiles(files) {
+  await assertStorage(files.reduce((sum, file) => sum + file.size, 0));
   const prepared = [];
-  let bytes = 0;
   for (const file of files) {
-    const mime = mimeForName(file.name) || (allowedMimes.includes(file.type) ? file.type : null);
-    requireValue(!file.name.match(/\.(?:html?|svg|exe|msi|js|bat|cmd|mp4|mov|webm)$/i) && mime && await inspectFile(file, mime),
-      file.name + ' non è un PDF o un’immagine supportata.');
-    prepared.push({ name: file.name, mime, blob: file.slice(0, file.size, mime) });
-    bytes += file.size;
+    const mime = validMime(file.type) ? file.type : binaryMime;
+    const blob = file.slice(0, file.size, mime);
+    prepared.push({ name: file.name, mime, blob, sha256: await digestBlob(blob) });
   }
-  await assertStorage(bytes);
   return prepared;
+}
+
+export async function digestBlob(blob) {
+  const { fingerprint, fingerprintHex } = await import('./zip-write.js');
+  const hash = fingerprint();
+  const block = 1024 * 1024;
+  for (let offset = 0; offset < blob.size; offset += block) {
+    const size = Math.min(block, blob.size - offset);
+    const bytes = new Uint8Array(await blob.slice(offset, offset + size).arrayBuffer());
+    requireValue(bytes.length === size, 'Lettura incompleta del file originale.');
+    hash.update(bytes);
+  }
+  return fingerprintHex(hash);
 }
 
 export async function compressCover(file) {
@@ -43,11 +53,7 @@ export async function compressCover(file) {
 }
 
 export function fileName(file) {
-  const ext = (file.originalName ?? '').split('.').at(-1)?.toLowerCase();
-  const defaultExt = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif' };
-  const suffix = ext && mimeForName('file.' + ext) === file.mime ? ext : defaultExt[file.mime];
-  const name = file.name.replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_').trim() || 'documento';
-  return mimeForName(name) === file.mime ? name : name + '.' + suffix;
+  return (file.originalName || file.name).replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_').trim() || 'documento';
 }
 
 export function download(blob, name) {

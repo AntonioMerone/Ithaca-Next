@@ -21,7 +21,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   let retryAfter = 0;
   let consecutiveErrors = 0;
   let automaticPaused = false;
-  let status = { binding: null, queue: [], conflicts: [], imports: [], missing: [], authorized: false, phase: '', error: '', online: online() };
+  let status = { binding: null, queue: [], conflicts: [], imports: [], missing: [], documents: [], authorized: false, phase: '', error: '', online: online() };
 
   function publish(value) {
     status = { ...status, ...value, online: online(), authorized: Boolean(credential && credential.expires > Date.now()) };
@@ -44,6 +44,11 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   }
   function report(error) {
     if (error?.name === 'AbortError') return;
+    const request = error?.request ? error.request + (error.status ? ' · HTTP ' + error.status : ' · rete') +
+      (error.reason ? ' · ' + error.reason : '') : '';
+    const diagnostic = [status.step, request].filter(Boolean).join(' · ');
+    if (diagnostic) console.warn('[Ithaca Drive]', diagnostic);
+    publish({ diagnostic });
     if (error?.status === 401) authorizeAgain(error.message);
     else {
       const local = error?.name === 'QuotaExceededError' ? 'Spazio locale insufficiente. I dati già salvati restano disponibili.'
@@ -135,19 +140,38 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       const { signal } = controller;
       const drive = client(session.token, { signal });
       const remote = archive(drive, binding);
-      publish({ phase: 'sync', error: '' });
+      publish({ phase: 'sync', error: '', diagnostic: '', step: 'Verifica archivio ITHACA' });
       try {
         await verifyRoot(drive, binding.root);
+        const provisioned = new Set();
+        for (const item of await store.queued()) {
+          signal.throwIfAborted();
+          if (provisioned.has(item.tripId)) continue;
+          publish({ step: 'Creazione delle cartelle del viaggio' });
+          await remote.provision(await store.operation(item.id));
+          provisioned.add(item.tripId);
+        }
+        publish({ step: 'Lettura del registro remoto' });
         await pull(drive, remote, binding.cursor, signal);
         for (const item of await store.queued()) {
           signal.throwIfAborted();
           const op = await store.operation(item.id);
-          await store.receive(await remote.push(op), true);
+          publish({ step: 'Invio delle modifiche in attesa' });
+          await store.receive(await remote.push(op, (row, sent, size) => {
+            const percent = size ? Math.floor(sent * 100 / size) : 0;
+            if (status.uploading?.id !== row.id || status.uploading.percent !== percent) {
+              publish({ step: 'Caricamento e verifica del documento', uploading: { id: row.id, name: row.name ?? 'Copertina', percent } });
+            }
+          }), true);
+          publish({ uploading: undefined });
         }
+        publish({ step: 'Verifica della struttura Documenti' });
+        await remote.reconcileFolders({ migrateAgain: manual });
         const { waiting } = await store.stats();
         if (waiting) throw Object.assign(new Error('Alcune operazioni Drive attendono una revisione precedente.'), { recoverable: true });
         await store.update({ dataLast: new Date().toISOString() });
         if (binding.downloads) {
+          publish({ step: 'Download e verifica dei documenti' });
           let downloadError;
           for (const id of (await store.stats()).missing) {
             signal.throwIfAborted();
@@ -165,7 +189,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         retryAfter = 0;
         automaticPaused = false;
         return true;
-      } finally { controller = undefined; publish({ phase: '' }); }
+      } finally { controller = undefined; publish({ phase: '', uploading: undefined }); }
     }).catch(error => {
       report(error);
       if (error.name !== 'AbortError' && online()) {
@@ -175,6 +199,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       return false;
     }).finally(async () => {
       working = undefined;
+      publish({ step: '' });
       await refresh().catch(report);
       schedule();
     });
@@ -184,10 +209,11 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   async function connect() {
     requireValue(online(), 'Serve una connessione Internet per autorizzare Google Drive.');
     requireValue(!working, 'Attendi il completamento della sincronizzazione in corso.');
-    publish({ phase: 'auth', error: '', account: undefined, roots: undefined, preview: undefined, storageQuota: undefined });
+    publish({ phase: 'auth', error: '', diagnostic: '', step: 'Autorizzazione Google', account: undefined, roots: undefined, preview: undefined, storageQuota: undefined });
     try {
       const token = await authorize();
       const drive = client(token.token, {});
+      publish({ step: 'Verifica dell’account Google' });
       const { user, storageQuota } = await drive.about();
       requireValue(user?.permissionId && user?.emailAddress, 'Impossibile verificare l’identità dell’account Google.');
       const account = { id: user.permissionId, email: user.emailAddress };
@@ -200,6 +226,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       clearTimeout(expiry);
       expiry = setTimeout(() => authorizeAgain('Il token Google è scaduto. Ricollega Google Drive.'), Math.max(0, token.expires - Date.now()));
       publish({ account, storageQuota });
+      publish({ step: 'Ricerca dell’archivio ITHACA' });
       if (binding) {
         await verifyRoot(drive, binding.root);
         await store.update({ enabled: true });
@@ -208,10 +235,10 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         publish({ roots });
       }
       return true;
-    } catch (error) { authorizeAgain(error.message); return false; }
+    } catch (error) { report(error); authorizeAgain(error.message); return false; }
     finally {
       await refresh().catch(report);
-      publish({ phase: '' });
+      publish({ phase: '', step: '' });
       if (status.binding?.enabled && status.authorized) schedule(50);
     }
   }

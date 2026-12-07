@@ -2,14 +2,14 @@ import { config } from './config.js';
 
 const api = 'https://www.googleapis.com/drive/v3/';
 const uploads = 'https://www.googleapis.com/upload/drive/v3/files';
-const fileFields = 'id,name,mimeType,parents,appProperties,size,trashed';
+const fileFields = 'id,name,mimeType,parents,appProperties,size,trashed,sha256Checksum';
 export const folderMime = 'application/vnd.google-apps.folder';
 export const quote = value => "'" + String(value).replace(/[\\']/g, '\\$&') + "'";
 export const property = (key, value) => 'appProperties has { key=' + quote(key) + ' and value=' + quote(value) + ' }';
 export const validDriveId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 
 export class DriveError extends Error {
-  constructor(status, reason = '', retryAfter = 0) {
+  constructor(status, reason = '', retryAfter = 0, request = '') {
     super(status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
       : reason === 'storageQuotaExceeded' ? 'Lo spazio disponibile su Google Drive è esaurito.'
       : status === 403 ? 'Google Drive non consente l’accesso alla risorsa o ha limitato le richieste.'
@@ -17,8 +17,9 @@ export class DriveError extends Error {
       : status === 429 || status >= 500 ? 'Google Drive è temporaneamente indisponibile o ha limitato le richieste.'
       : status === 0 ? 'Connessione a Google Drive interrotta.' : 'Google Drive ha rifiutato l’operazione (' + status + ').');
     this.status = status;
-    this.reason = reason;
+    this.reason = /^[A-Za-z0-9_]+$/.test(reason) ? reason : '';
     this.retryAfter = retryAfter;
+    this.request = request;
   }
 }
 
@@ -38,22 +39,24 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     return result;
   }
   async function send(path, { query, method = 'GET', body, json, headers = {}, allow = [] } = {}) {
+    const target = url(path, query);
+    const request = method + ' ' + target.pathname.replace(/(\/drive\/v3\/files\/)[A-Za-z0-9_-]+$/, '$1:id');
     let response;
     try {
-      response = await transport(url(path, query), { method, signal, cache: 'no-store', credentials: 'omit',
+      response = await transport(target, { method, signal, cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', redirect: 'error',
         headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
         body: json === undefined ? body : JSON.stringify(json)
       });
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      throw new DriveError(0);
+      throw new DriveError(0, '', 0, request);
     }
     if (response.ok || allow.includes(response.status)) return response;
     const parsed = await response.json().catch(() => null);
     const delay = response.headers.get('Retry-After');
     const retryAfter = delay ? (/^\d+$/.test(delay) ? Number(delay) * 1000 : Math.max(0, Date.parse(delay) - Date.now())) : 0;
-    throw new DriveError(response.status, parsed?.error?.errors?.[0]?.reason, retryAfter || 0);
+    throw new DriveError(response.status, parsed?.error?.errors?.[0]?.reason, retryAfter || 0, request);
   }
   async function retry(work) {
     for (let attempt = 0; ; attempt++) {
@@ -109,6 +112,23 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
       return verified;
     };
     if (old) return check(old);
+    if (!blob.size) {
+      const boundary = 'ithaca-' + metadata.id;
+      const body = new Blob(['--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
+        JSON.stringify(metadata), '\r\n--' + boundary + '\r\nContent-Type: ' + metadata.mimeType + '\r\n\r\n',
+        blob, '\r\n--' + boundary + '--\r\n']);
+      return retry(async () => {
+        try {
+          return check(await (await send(uploads, { query: { uploadType: 'multipart', fields: fileFields }, method: 'POST', body,
+            headers: { 'Content-Type': 'multipart/related; boundary=' + boundary } })).json());
+        } catch (error) {
+          if (error.status !== 409 && !isRetryableDriveError(error)) throw error;
+          const existing = await confirmed(metadata.id);
+          if (existing) return check(existing);
+          throw error;
+        }
+      });
+    }
     for (let sessionAttempt = 0; sessionAttempt < options.attempts; sessionAttempt++) {
       let session;
       let offset = 0;
@@ -129,7 +149,11 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
             if (!isRetryableDriveError(error)) throw error;
             response = await retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308] }));
           }
-          if (response.status !== 308) return check(await response.json());
+          if (response.status !== 308) {
+            const completed = check(await response.json());
+            progress(blob.size, blob.size);
+            return completed;
+          }
           const next = nextByte(response, blob.size);
           if (next <= offset && ++stalled >= options.attempts) throw new DriveError(0);
           if (next > offset) stalled = 0;
@@ -170,6 +194,16 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     createFolder: metadata => existingOrCreate({ ...metadata, mimeType: folderMime }),
     tag: (id, appProperties) => retry(async () => (await send(idPath(id), { method: 'PATCH', json: { appProperties }, query: { fields: fileFields } })).json()),
     rename: (id, name) => retry(async () => (await send(idPath(id), { method: 'PATCH', json: { name }, query: { fields: fileFields } })).json()),
+    move: (id, from, to) => retry(async () => {
+      const query = { addParents: to, removeParents: from, fields: fileFields };
+      try { return await (await send(idPath(id), { method: 'PATCH', json: {}, query })).json(); }
+      catch (error) {
+        if (!isRetryableDriveError(error) && error.status !== 400) throw error;
+        const current = await get(id);
+        if (current.parents?.includes(to) && !current.parents.includes(from)) return current;
+        throw error;
+      }
+    }),
     trash: id => retry(() => send(idPath(id), { method: 'PATCH', json: { trashed: true } })),
     upload,
     download: (id, maxBytes) => retry(async () => {

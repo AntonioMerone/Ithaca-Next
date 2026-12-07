@@ -78,6 +78,7 @@ export function createRepository(db) {
     const store = name => tx.objectStore(name);
     const api = {
       get: (name, id) => request(store(name).get(id)),
+      has: async (name, id) => (await request(store(name).getKey(id))) !== undefined,
       all: name => request(store(name).getAll()),
       by: (name, idx, key) => request(store(name).index(idx).getAll(key)),
       add: (name, row) => request(store(name).add(row)),
@@ -138,8 +139,9 @@ export function createRepository(db) {
   }
   async function addFiles(t, tripId, itemId, files, label = null) {
     for (const prepared of files) {
-      const { blob, name, mime } = prepared;
-      const file = record({ tripId, itemId, name, originalName: name, mime, size: blob.size, label });
+      const { blob, name, mime, sha256 } = prepared;
+      const file = record({ tripId, itemId, name: name.trim() ? name : 'Documento', originalName: name,
+        mime, size: blob.size, label, ...(sha256 ? { sha256 } : {}) });
       await t.add('files', validate('files', file));
       await t.add('blobs', { id: file.id, blob });
     }

@@ -1,5 +1,5 @@
 import { tripPath, withQuery } from '../router.js';
-import { clean, optional, profiles, roles, modes, boards, newLeg, newStay, newItem, record, safeLink, requireValue, limits, fileAccept, validateRecord } from '../model.js';
+import { clean, optional, profiles, roles, modes, boards, newLeg, newStay, newItem, record, safeLink, requireValue, limits, validateRecord } from '../model.js';
 import { formatMoment, fullDate, nights, difference } from '../dates.js';
 import { createCost, decimal, formatMoney, payment, currencies, commonCurrencies } from '../money.js';
 import { defaultCurrency } from '../preferences.js';
@@ -115,7 +115,7 @@ export function itemEditor(ctx, original) {
   const categoryField = field('Nome nuova categoria', input('categoryName', '', { maxlength: 120 }));
   categoryField.hidden = true;
   category.addEventListener('change', () => { categoryField.hidden = category.value !== 'new'; if (!categoryField.hidden) categoryField.querySelector('input').focus(); });
-  const files = input('attachments', '', { type: 'file', multiple: true, accept: fileAccept });
+  const files = input('attachments', '', { type: 'file', multiple: true });
   const fileSelection = el('p', { class: 'muted', role: 'status' });
   files.addEventListener('change', () => {
     fileSelection.textContent = [...files.files].map(file => file.name + ' · ' + humanSize(file.size) +
@@ -131,7 +131,7 @@ export function itemEditor(ctx, original) {
     place: field('Luogo', input('place', base.place)),
     link: el('div', { class: 'stack small-gap' }, field('Indirizzo web', input('link', base.link, { inputmode: 'url', placeholder: 'https://' })),
       field('Testo del link', input('linkLabel', base.linkLabel))),
-    files: el('div', {}, field('Carica file', files, 'PDF e immagini. Lo spazio disponibile dipende dal dispositivo.'), fileSelection,
+    files: el('div', {}, field('Carica file', files, 'Qualsiasi tipo di file. Lo spazio disponibile dipende dal dispositivo.'), fileSelection,
       original && ctx.data.attachments(original.id).length > 0 && muted(countLabel(ctx.data.attachments(original.id).length, 'allegato già salvato', 'allegati già salvati')))
   };
   const active = new Set([query.get('field'), base.startDate || base.endDate || base.startTime || base.endTime || base.itinerary ? 'dates' : null,

@@ -1,4 +1,4 @@
-# Ithaca Next 2.0.0 con Google Drive
+# Ithaca Next 2.0.2 con Google Drive
 
 ## Configurazione Google Cloud
 
@@ -26,23 +26,24 @@
 ITHACA/
   Cina/
     Documenti/
-    Immagini/
     _sync/
       <id-operazione>.json
   Sud America/
     Documenti/
-    Immagini/
     _sync/
       <id-operazione>.json
 ```
 
-Le cartelle sono identificate da ID e `appProperties`. Ha effetto sul nome in Drive la modifica salvata in Ithaca. `_sync` contiene il registro immutabile che ricostruisce i viaggi. Ogni operazione del protocollo 1 identifica dispositivo, viaggio, eventi, revisioni di base e riferimenti ai Blob. I timestamp descrivono gli eventi. Le revisioni causali stabiliscono l’ordine delle modifiche concorrenti. Drive conserva i documenti originali e le fotografie di copertina già elaborate da Ithaca.
+Le cartelle sono identificate da ID e `appProperties`. Un viaggio nuovo ottiene `Documenti` e `_sync` anche se è vuoto, appena Drive è collegato, autorizzato e la sincronizzazione automatica è attiva. Le code già presenti usano la stessa procedura. La rinomina mantiene l’identificativo. I file e le copertine già presenti nella cartella storica `Immagini` vengono trasferiti in `Documenti` mediante modifica della cartella padre, mantenendo identificativo, nome e contenuto. La cartella precedente e i file estranei all’archivio restano in Drive. `_sync` contiene il registro immutabile che ricostruisce i viaggi. Il protocollo 1 identifica dispositivo, viaggio, revisioni, eventi e riferimenti ai Blob.
+
+Nelle impostazioni, **Apri archivio su Google Drive** e **Apri cartella del viaggio** usano gli identificativi confermati. I conteggi distinguono copie locali, documenti confermati e file in attesa di caricamento. In caso di errore, annota la fase, il codice HTTP e l’eventuale motivo riportati nel pannello. Questi dati bastano per identificare l’operazione senza condividere token o credenziali.
 
 ## Lavoro offline, conflitti e documenti
 
 - Offline puoi usare viaggi, informazioni e file già presenti sul dispositivo. Quando torna la rete, il motore riprende dalla coda se la sessione è ancora autorizzata. Con l’app aperta, la verifica periodica è di circa 30 secondi e può rallentare in caso di errori o quote API.
 - **Modifiche da riconciliare** compare quando due versioni dello stesso campo o una modifica e un’eliminazione concorrenti richiedono una scelta. Apri il confronto e salva la variante desiderata. Le modifiche compatibili sono integrate in automatico. Se un editor è aperto, la bozza resta visibile fino al salvataggio.
 - In modalità **Download automatico dei documenti**, Ithaca scarica gli originali quando riceve i metadati. Se la disabiliti, apri un allegato e premi **Scarica documento**. L’impronta SHA-256 e la dimensione vengono verificate prima di salvare in IndexedDB. I documenti scaricati si aprono offline.
+- Ogni tipo di file resta archiviabile. **Scarica originale** usa il nome originale. **Condividi** compare quando il dispositivo accetta il formato. Video e audio si riproducono con i controlli nativi se il browser dispone del codec. Aggiorna entrambi i dispositivi alla 2.0.2 prima di usare i nuovi formati.
 - **Rimuovi solo la copia locale** lascia l’originale su Drive e sospende il download automatico di quel file finché non lo richiedi. **Elimina documento** propaga invece l’eliminazione dal viaggio. Il registro conserva l’eliminazione e Drive conserva i file storici necessari per correlare modifiche offline.
 - Un backup ZIP completo recupera gli allegati mancanti, anche in modalità a richiesta. Se un originale non è raggiungibile, Ithaca segnala il file e sospende l’esportazione. Dopo un ripristino, usa **Includi i viaggi importati** per condividere deliberatamente le nuove copie.
 
@@ -59,10 +60,12 @@ Le cartelle sono identificate da ID e `appProperties`. Ha effetto sul nome in Dr
 
 ## Collaudo reale isolato
 
-1. Apri Ithaca pubblicata o un’origine di prova autorizzata in due profili indipendenti. Apri le impostazioni Drive e autorizza lo stesso account dedicato in entrambi. Puoi utilizzare **Collaudo Drive con dati sintetici** prima di confermare il collegamento a uno dei tuoi archivi.
-2. Nella sessione A scegli **Crea e verifica la prova**. Ithaca crea una cartella `ITHACA — Collaudo sintetico`, un viaggio di prova, un JSON e un documento di testo. Copia l’identificativo mostrato dopo la verifica delle impronte.
-3. Nella sessione B incolla l’identificativo e scegli **Verifica la prova esistente**. Controlla che l’identità e l’identificativo coincidano e che appaia l’esito di lettura. A prova terminata puoi spostare la cartella sintetica nel cestino di Drive.
-4. Per il collaudo funzionale usa un account di prova separato oppure una nuova cartella ITHACA dedicata ai soli dati sintetici, accessibile allo stesso client. Conferma il collegamento in A. Crea `Cina`, collega B, verifica il viaggio, aggiungi una nota in A e un soggiorno in B, poi una spesa e un colore in A. Carica in B un PDF sintetico e controlla in A l’anteprima e il documento offline. Esegui modifiche indipendenti e due modifiche differenti alla stessa nota, poi riconciliale. Verifica una cancellazione, crea `Sud America` e controlla che su Drive esista una sola cartella per viaggio.
+1. Apri la 2.0.2 pubblicata oppure un’origine di prova autorizzata in due profili indipendenti. Nelle impostazioni Drive completa il consenso Google per lo stesso account. La sezione **Collaudo Drive con dati sintetici** è disponibile prima di associare gli archivi dei viaggi.
+2. Nella sessione A scegli **Crea e verifica la prova**. In Google Drive apri `ITHACA — Collaudo sintetico` e controlla il viaggio di prova, `Documenti` e `_sync`. La prova carica un TXT, un CSV, un binario senza estensione e il registro JSON. Conserva gli ID e le impronte SHA-256 riportati nel pannello.
+3. Nella sessione B incolla l’ID della cartella di prova e premi **Verifica la prova esistente**. Controlla che coincida ogni ID e che la verifica rilegga tutte le impronte. La seconda sessione legge le stesse risorse già create.
+4. Per collaudare la coda e la sincronizzazione completa, usa un account Google di prova abilitato all’OAuth e due profili vuoti. In A crea `Cina` senza file e conferma il collegamento a ITHACA. Usa il link del viaggio per verificare fisicamente `Documenti` e `_sync`. Collega B alla stessa radice.
+5. In A carica PDF, DOCX, ZIP e PKPASS sintetici, con due file diversi dallo stesso nome. Verifica i conteggi e le copie in `Documenti`. Scarica gli originali in B e confronta le impronte, ad esempio con `Get-FileHash -Algorithm SHA256 -LiteralPath 'file-sintetico'`. In B aggiungi una nota e verifica la sua comparsa in A. Rinomina `Cina`, crea offline `Sud America`, torna online e sincronizza due volte. Verifica che l’ID di `Cina` sia invariato e che il numero di cartelle e documenti coincida.
+6. Conserva gli ID effettivi dall’URL di Drive, le impronte e l’esito di ogni passaggio. Per un errore, usa il codice HTTP e la fase nelle impostazioni. Se consulti la scheda Rete del browser, registra solo metodo, percorso senza query e stato HTTP. A prova conclusa puoi spostare nel cestino le sole risorse sintetiche.
 
 ## Collaudo su iPhone fisico
 

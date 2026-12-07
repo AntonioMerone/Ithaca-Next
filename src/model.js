@@ -49,14 +49,21 @@ const types = {
   'image/heic': ['heic'],
   'image/heif': ['heif']
 };
-export const allowedMimes = Object.keys(types);
-export const fileAccept = [...allowedMimes, ...Object.values(types).flat().map(ext => '.' + ext)].join(',');
+const inspectedMimes = Object.keys(types);
 export const limits = Object.freeze({ warning: 10_000_000, cover: 5_000_000, json: 30_000_000, entries: 10_000 });
-export const mimeForName = name => allowedMimes.find(type => types[type].includes(name.split('.').at(-1)?.toLowerCase()));
+export const binaryMime = 'application/octet-stream';
+export const baseMime = type => type.split(';', 1)[0].trim();
+export const validMime = type => typeof type === 'string' && /^[\x20-\x7e]+$/.test(type) &&
+  /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/.test(baseMime(type));
+export const validSha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export const previewMimeForName = name => {
+  const extension = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase();
+  return inspectedMimes.find(type => types[type].includes(extension));
+};
 const decodeASCII = bytes => new TextDecoder('ascii').decode(bytes);
 
 export async function inspectFile(blob, mime) {
-  if (!blob.size || !allowedMimes.includes(mime)) return false;
+  if (!blob.size || !inspectedMimes.includes(mime)) return false;
   const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
   const text = decodeASCII(head);
   if (mime === 'application/pdf') return /^%PDF-\d\.\d/.test(text);
@@ -129,10 +136,10 @@ export function validateRecord(store, row) {
   if (store === 'days') requireValue((validDate(row.date) && row.relative == null ||
     !row.date && Number.isInteger(row.relative) && row.relative >= 0) && textFields(row, ['place', 'notes']), 'Giornata non valida.');
   if (store === 'files' || store === 'covers') {
-    requireValue(Number.isSafeInteger(row.size) && row.size > 0 && allowedMimes.includes(row.mime) &&
-      (store !== 'covers' || row.size <= limits.cover), 'Tipo o dimensione del file non consentiti.');
-    if (store === 'files') requireValue((row.itemId === null || validId(row.itemId)) && textFields(row, ['originalName', 'label']), 'Collegamento del documento non valido.');
-    else requireValue(row.mime.startsWith('image/'), 'La copertina deve essere un’immagine.');
+    requireValue(Number.isSafeInteger(row.size) && row.size >= 0 && validMime(row.mime), 'Tipo o dimensione del file non validi.');
+    if (store === 'files') requireValue((row.itemId === null || validId(row.itemId)) && textFields(row, ['originalName', 'label']) &&
+      (row.sha256 === undefined || validSha256(row.sha256)), 'Collegamento o impronta del documento non validi.');
+    else requireValue(row.size > 0 && row.size <= limits.cover && inspectedMimes.includes(row.mime) && row.mime.startsWith('image/'), 'La copertina deve essere un’immagine.');
   }
   return row;
 }

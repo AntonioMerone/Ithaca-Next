@@ -43,7 +43,8 @@ export function validateOperation(op, { remote = false } = {}) {
         (Object.hasOwn(event.before ?? {}, field) || Object.hasOwn(event.after ?? {}, field))), 'Risoluzione non valida.');
     if (assetStores.includes(event.store) && event.after && (remote || event.asset)) {
       requireValue(validDriveId(event.asset?.remoteId) && digest(event.asset.sha) &&
-        event.asset.size === event.after.size && event.asset.mime === event.after.mime,
+        event.asset.size === event.after.size && event.asset.mime === event.after.mime &&
+        (!event.after.sha256 || event.after.sha256 === event.asset.sha),
       'Allegato remoto privo di riferimento o impronta valida.');
     }
   }
@@ -107,7 +108,8 @@ function projectRecord(events) {
     if (!event.after) continue;
     const forced = event.resolve ?? [];
     for (const field of new Set([...Object.keys(event.before ?? {}), ...Object.keys(event.after)])) {
-      if (incidental.has(field) || equal(event.before?.[field], event.after[field]) && !forced.includes(field) && !forced.includes('$record')) continue;
+      if (incidental.has(field) || field === 'sha256' && event.store === 'files' ||
+        equal(event.before?.[field], event.after[field]) && !forced.includes(field) && !forced.includes('$record')) continue;
       const candidates = fields.get(field) ?? [];
       fields.set(field, [...candidates.filter(candidate => !precedes(candidate.op, event.op)), { op: event.op, value: event.after[field] }]);
     }
@@ -135,7 +137,9 @@ function projectRecord(events) {
   latestAssets.sort((a, b) => compare(a.op, b.op));
   const versions = [...new Map(latestAssets.map(event => [event.asset.sha, { op: event.op, value: event.asset }])).values()];
   if (versions.length > 1) conflict.push({ field: '$asset', variants: versions });
-  return { row: valid, original, heads: heads.map(event => event.op), conflict, asset: latestAssets.at(-1)?.asset };
+  const asset = latestAssets.at(-1)?.asset;
+  if (asset && newest.store === 'files' && valid.sha256) valid = { ...valid, sha256: asset.sha };
+  return { row: valid, original, heads: heads.map(event => event.op), conflict, asset };
 }
 
 export function projectTrip(operations) {

@@ -1,4 +1,35 @@
-# Report di consegna Ithaca Next 2.0.1
+# Report di consegna Ithaca Next 2.0.2 — Universal Files & Drive Fix
+
+## Diagnosi della sincronizzazione
+
+Gli otto file pubblici controllati su GitHub Pages, compresi configurazione OAuth, motore e client Drive e precache, hanno restituito HTTP 200 e coincidono byte per byte con il commit 2.0.1 `9898b99`. Nella sessione reale già aperta in Brave, le impostazioni 2.0.1 mostravano **Google Drive scollegato** e il pulsante **Collega Google Drive**. In quel profilo mancava l’associazione con ITHACA, quindi il motore non poteva creare le cartelle. In Edge isolato, Google Identity Services ha restituito HTTP 200 e il popup ha raggiunto la pagina di accesso Google. L’app usa lo scope `drive.file` e verifica l’account tramite `about.get`. Le risorse private sono verificabili dopo il consenso. [Produzione Ithaca Next](https://antoniomerone.github.io/Ithaca-Next/) · [Ambiti OAuth Drive](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+
+Un secondo difetto riguarda l’ordine delle operazioni nella 2.0.1. La creazione delle cartelle avveniva dopo una lettura obbligatoria di `changes.list`. Se quella chiamata falliva, la coda locale rimaneva valida ma la creazione delle cartelle non partiva. Nella 2.0.2, verificato l’archivio associato, il motore crea le cartelle dei viaggi pendenti prima di leggere il registro. Il test intercetta un errore 403 nella lettura e verifica che `Cina`, `Documenti` e `_sync` esistano già. Quel test conferma il difetto nel codice senza attribuire un errore HTTP al profilo Brave.
+
+## Risultato e compatibilità
+
+- Entrambi i selettori archiviano tutti i formati del sistema, compresi file binari sconosciuti, senza estensione e da zero byte. Il Blob conserva i byte originali, il MIME utilizzabile, il nome originale e le associazioni. SHA-256 è calcolata a blocchi per i nuovi documenti. Le anteprime usano PDF.js e i visualizzatori nativi supportati. HTML e altri contenuti attivi restano allegati scaricabili.
+- Drive usa `ITHACA/<viaggio>/Documenti` per i file e `ITHACA/<viaggio>/_sync` per il registro immutabile. I vecchi allegati in `Immagini` vengono trasferiti attraverso il cambio della cartella padre, con lo stesso ID e senza eliminare risorse. Caricamenti resumable, ID pregenerati e confronti di dimensione e SHA-256 proteggono la ripresa e la deduplicazione. [Upload Drive](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
+- Il pannello mostra account, archivio, cartelle confermate, copie locali, conteggi confermati, file in attesa, attività e diagnostica HTTP. I link usano gli ID restituiti da Drive. La prova sintetica opzionale mostra anche gli ID dei file e le impronte rilette.
+- Schema IndexedDB 3, manifest, scope e formati ZIP singolo e in più parti vengono riutilizzati. La 2.0.1 applicava un filtro MIME anche alla lettura. I dispositivi collegati devono essere aggiornati alla 2.0.2 prima di condividere i nuovi formati. I limiti pratici dipendono dal dispositivo e dalla quota Drive. La visualizzazione e la condivisione dipendono anche dai codec e dalle funzioni disponibili sul sistema.
+
+## File interessati
+
+- Allegati e integrità in `src/model.js`, `src/files.js`, `src/db.js`, `src/backup.js`, `src/zip-index.js` e `src/zip-write.js`.
+- Sincronizzazione e protocollo in `src/sync/{archive,drive-client,engine,operations,storage}.js`. Selettori, anteprime e pannello in `src/views/{documents,items,drive}.js` e autorizzazione CSP dei media locali in `index.html`.
+- Versione e release in `src/preferences.js`, `package.json`, `package-lock.json` e `sw-assets.js`. Prove in `tests/{browser,drive-fixture,universal.test}.mjs`. Guide in `README.md` e `ITHACA_GOOGLE_DRIVE_SETUP.md`.
+
+## Collaudo reale ancora da completare
+
+La verifica della pagina pubblica e dell’apertura del popup è reale. La creazione di risorse private, la rilettura degli originali da una seconda sessione, la propagazione di una modifica e il controllo dei duplicati sul servizio reale richiedono l’autorizzazione interattiva. La procedura parte da un archivio sintetico separato e produce identificativi e impronte verificabili. [Collaudo Google Drive](ITHACA_GOOGLE_DRIVE_SETUP.md#collaudo-reale-isolato)
+
+## Esito delle regressioni 2.0.2
+
+- **15 prove di dominio e 22 prove Edge superate**, incluse le regressioni della 2.0.1. Il nuovo scenario ha verificato in due profili isolati le cartelle di un viaggio vuoto, il trasferimento di originali eterogenei, i nomi duplicati con contenuti diversi, la migrazione da `Immagini` con lo stesso ID, il download senza anteprima, l’anteprima PDF con MIME generico e l’audio WAV nativo. Drive e OAuth sono simulati in questi test.
+- L’aggiornamento dalla 2.0.1 ha confrontato record, impronte degli allegati e copertine, preferenze, associazione Drive e operazioni pendenti prima e dopo l’aggiornamento. I dati sono rimasti consultabili offline. È passata anche la regressione di migrazione dalla 1.0.2.
+- `npm run test:static` ha verificato HTTPS sul percorso `/Ithaca-Next/`. L’artefatto locale contiene **251 file**, inclusa `.nojekyll`, e la precache comprende **235 risorse**. Commit e pubblicazione restano a carico dell’utente.
+
+## Cronologia della versione 2.0.1
 
 ## Guasto riprodotto su GitHub Pages
 

@@ -1,12 +1,14 @@
-# Ithaca Next 2.0.1 — Correzione di avvio su GitHub Pages
+# Ithaca Next 2.0.2 — Universal Files & Drive Fix
 
 Ithaca Next organizza viaggi, informazioni, itinerari, spese e documenti in una PWA personale. L’archivio risiede in IndexedDB sul dispositivo. L’app usa HTML, CSS e JavaScript con moduli ES e funziona offline dopo la prima preparazione della cache.
 
-La 2.0.1 ripristina la pubblicazione delle dipendenze SHA-256 che GitHub Pages escludeva durante l’elaborazione Jekyll. L’interfaccia locale si apre appena IndexedDB è pronto. Il controllo dello stato Drive prosegue separatamente. L’aggiornamento riutilizza l’archivio esistente sullo stesso indirizzo.
+La 2.0.2 permette di allegare ogni file offerto dal selettore del dispositivo, anche senza estensione, MIME dichiarato o contenuto. Conserva nome originale, byte, tipo MIME e SHA-256. PDF, immagini, audio e video hanno un’anteprima quando il browser la supporta. Gli altri file possono essere scaricati e, se il sistema lo consente, condivisi con un’app esterna.
+
+L’interfaccia locale si apre appena IndexedDB è pronto. Drive prosegue separatamente. L’aggiornamento riutilizza lo stesso archivio locale e la coda esistente.
 
 ## Google Drive e sincronizzazione
 
-Apri **Impostazioni → Google Drive e sincronizzazione**, autorizza l’account dedicato e verifica l’anteprima del primo collegamento. Sul secondo dispositivo usa lo stesso account e seleziona il medesimo archivio ITHACA. Copertine, documenti e modifiche ai viaggi passano per Drive. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
+Apri **Impostazioni → Google Drive e sincronizzazione**, autorizza l’account dedicato e conferma l’associazione con ITHACA. Il pannello mostra l’identificativo dell’archivio e le cartelle confermate dei viaggi. Ogni viaggio sincronizzato ha un’unica cartella `Documenti` per i file originali e una cartella `_sync` per il registro. Sul secondo dispositivo usa lo stesso account e scegli lo stesso ITHACA. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
 
 Le modifiche vengono registrate insieme al salvataggio locale e inviate quando Ithaca è aperta, online e autorizzata. Le modifiche indipendenti si integrano. Se due dispositivi modificano lo stesso campo, dal pannello Drive puoi confrontare le versioni. Le eliminazioni esplicite si propagano agli altri dispositivi. Per un allegato già sincronizzato puoi rimuovere soltanto la copia sul dispositivo dal menu del visualizzatore.
 
@@ -55,6 +57,7 @@ Il database `ithaca-next`, le preferenze `ithaca-next:*`, il manifest e le cache
 - **Costo** conserva `amount` e `paid` in unità minime intere, con `paid: null` per il pagamento non indicato. Il calcolo dei totali usa interi a precisione arbitraria e mantiene separate le valute. La tabella locale segue le unità minime pubblicate dall’ente di manutenzione ISO 4217. [SIX, elenco delle valute e delle unità minime](https://www.six-group.com/en/products-services/financial-information/market-reference-data/data-standards.html)
 - **Note** contiene gli appunti cronologici e alimenta sia la pagina Note sia il Riepilogo. La conversione salva l’Item e rimuove l’appunto in una sola transazione. **DayMeta** conserva solo le giornate personalizzate o importate. Le giornate del periodo sono calcolate a partire dalle date del viaggio.
 - **File** conserva metadati e relazione canonica `itemId` facoltativa. Il Blob originale risiede nello store `blobs`. Documenti, Riepilogo e dettaglio leggono la stessa relazione.
+- I file con MIME assente o non valido sono conservati come `application/octet-stream`. Le copie Drive in `Immagini` create dalle versioni precedenti vengono spostate in `Documenti` mantenendo il loro ID. Aggiorna i dispositivi collegati alla 2.0.2 prima di sincronizzare o ripristinare file in formati introdotti da questa versione.
 - **Backup ZIP v1** contiene manifest, dati JSON, documenti originali e copertine. Il formato **v2 in più parti** associa un indice a uno o più ZIP di contenuto. In entrambi i casi il ripristino verifica percorsi, riferimenti, dimensioni, CRC e impronte SHA-256 prima di aggiungere copie con ID rigenerati.
 
 ## Spazio e backup
@@ -73,7 +76,7 @@ npm.cmd ci
 npm.cmd run test:browser
 ```
 
-Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. La prova di aggiornamento serve il commit `19555ad` della 1.0.2, poi passa alla 2.0.1 sullo stesso indirizzo e verifica anche la ripresa della migrazione dopo la chiusura di un’altra scheda. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build su HTTPS al percorso `/Ithaca-Next/`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
+Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. Le prove installano le versioni 1.0.2 e 2.0.1 dalla cronologia Git e passano alla 2.0.2 sullo stesso indirizzo. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build su HTTPS al percorso `/Ithaca-Next/`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
 
 ## Commit e push
 
@@ -83,10 +86,10 @@ Da PowerShell, nella cartella del progetto, aggiungi esplicitamente i file del p
 $ithacaRepo = (Get-Location).Path
 function Invoke-IthacaGit { & git -c "safe.directory=$ithacaRepo" -C $ithacaRepo @args }
 Invoke-IthacaGit status --short --branch
-Invoke-IthacaGit add -- .nojekyll README.md ITHACA_NEXT_REPORT.md index.html sw.js sw-assets.js package.json package-lock.json src tests
+Invoke-IthacaGit add -- .nojekyll README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html sw.js sw-assets.js package.json package-lock.json src tests
 Invoke-IthacaGit diff --cached --name-status
 Invoke-IthacaGit diff --cached --check
-Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.1 - Fix GitHub Pages startup"
+Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.2 - Universal Files and Drive Fix"
 Invoke-IthacaGit remote get-url origin
 Invoke-IthacaGit push origin Main
 ```

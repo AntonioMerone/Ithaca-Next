@@ -1,13 +1,19 @@
 import { tripPath } from '../router.js';
-import { clean, optional, fileAccept, limits, requireValue } from '../model.js';
+import { baseMime, binaryMime, clean, optional, limits, requireValue, inspectFile, previewMimeForName } from '../model.js';
 import { matches } from '../projections.js';
 import { prepareFiles, download, fileName, shareableFile } from '../files.js';
 import { infoUrl } from './trips.js';
 import { el, icon, action, nav, title, sectionTitle, muted, empty, input, select, field, submit, line, list,
   toolbar, humanSize, countLabel, join, menu, menuButton, form, confirmAction, dialog, chips } from '../ui.js';
 
-const pdf = item => item.mime === 'application/pdf';
-export const documentType = file => pdf(file) ? 'PDF' : file.mime.split('/')[1].toUpperCase();
+const previewMime = item => baseMime(item.mime) !== binaryMime ? baseMime(item.mime) : previewMimeForName(item.originalName || item.name) ?? binaryMime;
+const pdf = item => previewMime(item) === 'application/pdf';
+const image = item => previewMime(item).startsWith('image/');
+export const documentType = file => {
+  const mime = previewMime(file);
+  const extension = /\.([a-z0-9]{1,12})$/i.exec(file.originalName || file.name)?.[1];
+  return pdf(file) ? 'PDF' : image(file) ? mime.split('/')[1].toUpperCase() : extension?.toUpperCase() ?? (mime === binaryMime ? 'File' : mime);
+};
 const fileInfo = file => join(documentType(file), humanSize(file.size));
 const fileUrl = file => tripPath(file.tripId, 'documents/' + file.id);
 
@@ -46,7 +52,7 @@ async function removeFile(ctx, file, onDelete) {
 }
 
 export function uploadDialog(ctx, itemId = '') {
-  const picking = input('files', '', { type: 'file', multiple: true, accept: fileAccept, required: true, autofocus: true });
+  const picking = input('files', '', { type: 'file', multiple: true, required: true, autofocus: true });
   const picked = el('div', { class: 'stack small-gap', role: 'status' });
   picking.addEventListener('change', () => picked.replaceChildren(...[...picking.files].map(file =>
     el('p', { class: file.size > limits.warning ? 'file-warning' : 'muted' }, join(file.name, humanSize(file.size),
@@ -65,14 +71,14 @@ export function uploadDialog(ctx, itemId = '') {
       ctx.redraw();
       ctx.toast(countLabel(prepared.length, 'file salvato', 'file salvati') + '.');
     } catch (error) { throw ctx.formError(error); }
-  }, field('File', picking, 'PDF, JPEG, PNG, WebP e HEIC/HEIF. Lo spazio disponibile dipende dal dispositivo.'), picked,
+  }, field('File', picking, 'Qualsiasi tipo di file. Lo spazio disponibile dipende dal dispositivo.'), picked,
   field('Informazione collegata', target), label, submit('Salva file')));
 }
 
 export function fileRow(ctx, file, { controls = false } = {}) {
   const item = ctx.data.item(file.itemId);
   const row = line(file.name, join(item?.title, fileInfo(file)), fileUrl(file), {
-    icon: pdf(file) ? 'file' : 'image', color: pdf(file) ? 'terra' : 'lavanda',
+    icon: image(file) ? 'image' : 'file', color: pdf(file) ? 'terra' : 'lavanda',
     after: controls ? menu('Menu documento ' + file.name, [
       menuButton('Rinomina o collega', () => editFile(ctx, file)),
       menuButton('Esporta', () => exportFile(ctx, file)),
@@ -82,9 +88,10 @@ export function fileRow(ctx, file, { controls = false } = {}) {
   if (ctx.sync.shared(file.tripId)) {
     const status = el('small', { class: 'muted' });
     row.querySelector('.row-copy')?.append(status);
-    ctx.repo.getBlob(file.id).then(blob => {
+    Promise.all([ctx.repo.getBlob(file.id), ctx.repo.sync.asset(file.id)]).then(([blob, asset]) => {
       if (!ctx.active()) return;
-      status.textContent = blob ? 'Disponibile offline' : 'Da scaricare';
+      status.textContent = asset ? (blob ? 'Disponibile offline · confermato su Drive' : 'Confermato su Drive · da scaricare')
+        : 'Disponibile offline · in attesa di caricamento';
     }).catch(() => { status.textContent = 'Stato documento non disponibile'; });
   }
   return row;
@@ -100,7 +107,7 @@ export function documents(ctx, item = null) {
   function populate() {
     const groups = new Map();
     const visible = docs.filter(file => matches(search.value, file.name) &&
-      (filter === 'all' || filter === 'pdf' && pdf(file) || filter === 'images' && !pdf(file)));
+      (filter === 'all' || filter === 'pdf' && pdf(file) || filter === 'images' && image(file)));
     for (const file of visible) {
       const linked = ctx.data.item(file.itemId);
       const key = linked ? ctx.data.category(linked.categoryId)?.name ?? 'Generale' : file.label || 'Generale';
@@ -212,7 +219,7 @@ export function viewer(ctx, file) {
     if (ctx.sync.shared(file.tripId) && await ctx.repo.sync.asset(file.id)) removeLocal.hidden = false;
     if (!ctx.active()) return;
     const name = fileName(file);
-    buttons.prepend(action('Esporta file', () => ctx.run(() => download(blob, name)), { class: 'primary', icon: 'download' }));
+    buttons.prepend(action('Scarica originale', () => ctx.run(() => download(blob, name)), { class: 'primary', icon: 'download' }));
     const shareData = shareableFile(blob, name);
     if (shareData) {
       buttons.append(action('Condividi', async () => {
@@ -220,10 +227,22 @@ export function viewer(ctx, file) {
         catch (error) { if (error.name !== 'AbortError') ctx.toast('Condivisione non riuscita. Puoi esportare il file.'); }
       }, { class: 'secondary', icon: 'share' }));
     }
-    if (pdf(file)) { await renderPdf(ctx, blob, preview); return; }
-    const img = el('img', { alt: file.name, src: ctx.objectURL(blob), class: 'document-image' });
-    img.addEventListener('error', () => preview.replaceChildren(muted('Questo browser non può mostrare l’anteprima. Esporta il file per aprirlo con un’app del dispositivo.')), { once: true });
-    preview.replaceChildren(img);
+    const declared = baseMime(file.mime);
+    let mime = previewMime(file);
+    if (mime !== declared && !await inspectFile(blob, mime)) mime = declared;
+    if (!ctx.active()) return;
+    if (mime === 'application/pdf') { await renderPdf(ctx, blob, preview); return; }
+    const fallback = () => preview.replaceChildren(muted(file.mime), muted('Anteprima non disponibile. Scarica o condividi l’originale per aprirlo con un’app del dispositivo.'));
+    let media;
+    if (mime.startsWith('image/') && !mime.endsWith('+xml')) media = el('img', { alt: file.name, class: 'document-image' });
+    if (mime.startsWith('audio/') || mime.startsWith('video/')) {
+      const element = el(mime.split('/')[0], { controls: true, preload: 'metadata', class: 'document-image', 'aria-label': file.name });
+      if (element.canPlayType(file.mime)) media = element;
+    }
+    if (!media) { fallback(); return; }
+    media.addEventListener('error', fallback, { once: true });
+    media.src = ctx.objectURL(mime === declared ? blob : blob.slice(0, blob.size, mime));
+    preview.replaceChildren(media);
   }).catch(() => { if (ctx.active()) preview.replaceChildren(muted('Anteprima non disponibile. Esporta il file originale per aprirlo sul dispositivo.')); });
   return [file.name, el('div', { class: 'stack' }, title(file.name, join(ctx.trip.name, fileInfo(file)),
     menu('Menu documento', [menuButton('Rinomina o collega', () => editFile(ctx, file)),

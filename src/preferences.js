@@ -1,7 +1,7 @@
 import { validCurrency } from './money.js';
 
 const prefix = 'ithaca-next:';
-export const version = '2.0.1';
+export const version = '2.0.2';
 export const getPreference = (key, fallback = null) => {
   try { return JSON.parse(localStorage.getItem(prefix + key)) ?? fallback; }
   catch { return fallback; }

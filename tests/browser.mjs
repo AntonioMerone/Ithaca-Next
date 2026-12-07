@@ -242,7 +242,7 @@ test('Edge · Proiezioni demo, PDF offline, download e ripristino ZIP', { timeou
     await byText(page, 'Pagina 1 di 2').waitFor();
     await screenshot(page, '07-visualizzatore-pdf-mobile.png');
     const docDownload = page.waitForEvent('download');
-    await button(page, 'Esporta file').click();
+    await button(page, 'Scarica originale').click();
     assert.equal(digest(await readFile(await (await docDownload).path())), digest(pdf.buffer));
     await button(page, 'Indietro a Documenti').click();
     await heading(page, 'Documenti');
@@ -516,7 +516,7 @@ test('Edge · PDF di 260 MiB, ZIP oltre 250 MB, cancellazione e ripristino offli
     await page.goto(server.url + '#/trip/' + restored.files[0].tripId + '/documents/' + restored.files[0].id);
     await heading(page, name);
     const restoredDownload = page.waitForEvent('download');
-    await button(page, 'Esporta file').click();
+    await button(page, 'Scarica originale').click();
     assert.equal(await digestFile(await (await restoredDownload).path()), originalHash);
     assert.deepEqual(errors, []);
   } finally {
@@ -588,7 +588,7 @@ test('Edge · Memoria insufficiente durante lo ZIP, ripristino in parti e invoca
     const copy = restored.files.find(file => !trip.endsWith(file.tripId));
     await page.goto(server.url + '#/trip/' + copy.tripId + '/documents/' + copy.id);
     const proof = page.waitForEvent('download');
-    await button(page, 'Esporta file').click();
+    await button(page, 'Scarica originale').click();
     assert.equal(await digestFile(await (await proof).path()), digest(pdf.buffer));
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -1145,6 +1145,136 @@ test('Edge · Drive simulato, due archivi indipendenti, offline, conflitti, orig
   } finally { await Promise.all([first.context.close(), second.context.close()]); }
 });
 
+test('Edge · Archiviazione universale su due dispositivi, cartelle immediate e recupero dei file precedenti', { timeout: 75_000 }, async () => {
+  const first = await setup(390);
+  const second = await setup(430);
+  const [A, B] = [first.page, second.page];
+  const drive = simulatedDrive();
+  const driveSettings = async page => {
+    await page.evaluate(() => { location.hash = '/settings/drive'; });
+    await heading(page, 'Google Drive e sincronizzazione');
+    await page.waitForFunction(() => window.google?.accounts?.oauth2);
+  };
+  const synced = page => byText(page, 'Informazioni sincronizzate').waitFor(waitOptions);
+  const wave = Buffer.alloc(44 + 1600);
+  wave.write('RIFF', 0);
+  wave.writeUInt32LE(wave.length - 8, 4);
+  wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20);
+  wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(8000, 24);
+  wave.writeUInt32LE(16000, 28);
+  wave.writeUInt16LE(2, 32);
+  wave.writeUInt16LE(16, 34);
+  wave.write('data', 36);
+  wave.writeUInt32LE(wave.length - 44, 40);
+  const entries = [
+    pdf, { ...pdf, name: 'PDF con MIME generico.pdf', mimeType: 'application/octet-stream' },
+    { name: 'Contratto.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from([1, 2, 255]) },
+    ...[['Foglio.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'], ['Cartella.zip', 'application/zip'],
+      ['Ripresa.mp4', 'video/mp4'], ['Audio.mp3', 'audio/mpeg'], ['Pass.pkpass', 'application/vnd.apple.pkpass'],
+      ['SenzaEstensione', ''], ['Duplicato.ignoto', 'application/x-ithaca'], ['Duplicato.ignoto', 'application/x-ithaca']].map(([name, mimeType], i) => (
+      { name, mimeType, buffer: Buffer.from([0, i, 255]) })),
+    { name: 'Vuoto', mimeType: '', buffer: Buffer.alloc(0) },
+    { name: 'Audio.wav', mimeType: 'audio/wav', buffer: wave },
+    { name: 'Dati.html', mimeType: 'text/html', buffer: Buffer.from('<script>window.activeAttachment = true</script>') }
+  ];
+  try {
+    await drive.install(first.context);
+    await drive.install(second.context);
+    await A.goto(server.url);
+    await addTrip(A, 'Viaggio già locale');
+    await link(main(A), 'Documenti').click();
+    await button(A, 'Aggiungi documenti').click();
+    const picker = A.locator('input[type=file]');
+    assert.equal(await picker.getAttribute('accept'), null);
+    await picker.setInputFiles(entries);
+    await button(A, 'Salva file').click();
+    await A.getByText('Contratto.docx', { exact: true }).waitFor(waitOptions);
+    await driveSettings(A);
+    await button(A, 'Collega Google Drive').click();
+    await button(A, 'Prepara nuovo archivio ITHACA').click();
+    await button(A, 'Crea e collega archivio').click();
+    await synced(A);
+    const root = drive.files().find(file => file.appProperties.kind === 'archive');
+    const priorTrip = drive.files().find(file => file.appProperties.kind === 'trip');
+    const documentFolder = drive.files().find(file => file.appProperties.kind === 'documents' && file.parents.includes(priorTrip.id));
+    assert.deepEqual(priorTrip.parents, [root.id]);
+    assert.equal(await link(A, 'Apri cartella del viaggio').getAttribute('href'), 'https://drive.google.com/drive/folders/' + priorTrip.id);
+    await A.getByText(entries.length + ' documenti locali · ' + entries.length + ' documenti confermati su Drive · 0 documenti in attesa di caricamento').waitFor(waitOptions);
+    const assets = drive.files().filter(file => file.appProperties.kind === 'asset');
+    assert.equal(assets.length, entries.length);
+    assert.ok(assets.every(file => file.parents[0] === documentFolder.id));
+    assert.equal(assets.filter(file => file.name === 'Duplicato.ignoto').length, 2);
+    for (const entry of entries) assert.ok(assets.some(file => file.name === entry.name && file.sha256Checksum === digest(entry.buffer)));
+
+    const olderFile = assets.find(file => file.name === 'Contratto.docx');
+    const legacy = drive.placeInLegacyImages(olderFile.id);
+    await button(A, 'Sincronizza adesso').click();
+    await A.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
+    assert.equal(drive.files().find(file => file.id === olderFile.id).parents[0], documentFolder.id);
+    assert.ok(drive.files().some(file => file.id === legacy));
+
+    drive.failChanges(true);
+    await A.evaluate(() => { location.hash = '/'; });
+    await heading(A, 'I miei viaggi');
+    await addTrip(A, 'Cina');
+    await driveSettings(A);
+    await A.getByText(/Lettura del registro remoto.*HTTP 403/).waitFor(waitOptions);
+    const emptyTrip = drive.files().find(file => file.name === 'Cina');
+    assert.ok(emptyTrip);
+    assert.deepEqual(drive.files().filter(file => file.parents?.includes(emptyTrip.id)).map(file => file.name).sort(), ['Documenti', '_sync']);
+    assert.equal(await link(A, 'Apri cartella del viaggio').count(), 2);
+    drive.failChanges(false);
+    await button(A, 'Sincronizza adesso').click();
+    await synced(A);
+    assert.deepEqual(drive.files().filter(file => file.name === 'Cina').map(file => file.id), [emptyTrip.id]);
+
+    await B.goto(server.url);
+    await heading(B, 'I miei viaggi');
+    await driveSettings(B);
+    await button(B, 'Collega Google Drive').click();
+    await button(B, 'Collega archivio').click();
+    await synced(B);
+    const restored = await repositoryState(B, true);
+    assert.equal(restored.files.length, entries.length);
+    assert.equal(restored.blobs.length, entries.length);
+    for (const row of restored.files) {
+      const local = Buffer.from(restored.blobs.find(blob => blob.id === row.id).sha).toString('hex');
+      assert.equal(local, row.sha256);
+      assert.ok(entries.some(file => file.name === row.originalName && digest(file.buffer) === local));
+    }
+    assert.equal(await link(B, 'Apri cartella del viaggio').count(), 2);
+    const doc = restored.files.find(file => file.name === 'Contratto.docx');
+    await second.context.setOffline(true);
+    await B.evaluate(path => { location.hash = path; }, '/trip/' + doc.tripId + '/documents/' + doc.id);
+    await heading(B, doc.name);
+    await B.getByText(/Anteprima non disponibile/).waitFor(waitOptions);
+    const result = B.waitForEvent('download');
+    await button(B, 'Scarica originale').click();
+    const download = await result;
+    assert.equal(download.suggestedFilename(), doc.originalName);
+    assert.equal(await digestFile(await download.path()), doc.sha256);
+    const active = restored.files.find(file => file.name === 'Dati.html');
+    await B.evaluate(path => { location.hash = path; }, '/trip/' + active.tripId + '/documents/' + active.id);
+    await heading(B, active.name);
+    await B.getByText(/Anteprima non disponibile/).waitFor(waitOptions);
+    assert.equal(await B.evaluate(() => window.activeAttachment), undefined);
+    assert.equal(await B.locator('iframe, object, embed').count(), 0);
+    const genericPdf = restored.files.find(file => file.name === 'PDF con MIME generico.pdf');
+    assert.equal(genericPdf.mime, 'application/octet-stream');
+    await B.evaluate(path => { location.hash = path; }, '/trip/' + genericPdf.tripId + '/documents/' + genericPdf.id);
+    await B.getByText('Pagina 1 di 2').waitFor(waitOptions);
+    const audio = restored.files.find(file => file.name === 'Audio.wav');
+    await B.evaluate(path => { location.hash = path; }, '/trip/' + audio.tripId + '/documents/' + audio.id);
+    await heading(B, audio.name);
+    await B.waitForFunction(() => document.querySelector('audio[controls]')?.duration > 0);
+    assert.deepEqual(first.errors, []);
+    assert.deepEqual(second.errors, []);
+  } finally { await Promise.all([first.context.close(), second.context.close()]); }
+});
+
 test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services non disponibile', { timeout: 40_000 }, async () => {
   const { context, page, errors } = await setup(390);
   let googleRequests = 0;
@@ -1209,10 +1339,15 @@ test('Edge · Diagnostica per un modulo assente e compatibilità della shell 2.0
   } finally { await context.close(); }
 });
 
-test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e asset ufficiali offline', { timeout: 75_000 }, async () => {
+for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99']]) {
+  test('Edge · Aggiornamento reale da ' + previous + ', record, coda e asset ufficiali offline', { timeout: 75_000 },
+    () => verifyUpgrade(previous, baseline));
+}
+
+async function verifyUpgrade(previous, baseline) {
   const root = new URL('../', import.meta.url);
   const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
-  const baseline = '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a';
+  const alreadyLinked = previous === '2.0.1';
   const archive = unzipSync(execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'archive', '--format=zip', baseline,
     'src', 'assets', 'vendor', 'index.html', 'manifest.webmanifest', 'sw.js', 'sw-assets.js'], { cwd: gitRoot, maxBuffer: 20 * 1024 * 1024 }));
   let latest = false;
@@ -1223,21 +1358,25 @@ test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e a
     await heading(page, 'I miei viaggi');
     await page.waitForFunction(() => navigator.serviceWorker.controller);
     const versionShown = () => page.evaluate(async () => (await import('./src/preferences.js')).version);
-    assert.equal(await versionShown(), '1.0.2');
+    assert.equal(await versionShown(), previous);
     const cover = new Blob([archive['assets/icon-192.png']], { type: 'image/png' });
     const example = demo(today(), cover);
     example.records.suggestions.push(record({ name: 'Musei', key: 'musei', color: 'terra', icon: 'book', hidden: false }));
     await seed(page, example);
-    await page.evaluate(async () => {
+    await page.evaluate(async alreadyLinked => {
       const { openDatabase, createRepository } = await import('./src/db.js');
       const { setPreference } = await import('./src/preferences.js');
       const archive = await openDatabase();
-      try { await createRepository(archive).createTrip({ name: 'Rotazione colori e archivio di prova' }); }
+      try {
+        const repo = createRepository(archive);
+        await repo.createTrip({ name: 'Rotazione colori e archivio di prova' });
+        if (alreadyLinked) await repo.sync.bind({ root: 'sintetico-archivio', account: { id: 'sintetico', email: 'sintetico@example.invalid' } });
+      }
       finally { archive.close(); }
       setPreference('currency', 'CHF');
-    });
+    }, alreadyLinked);
     const settingsState = () => page.evaluate(async () => {
-      const { openDatabase } = await import('./src/db.js');
+      const { openDatabase, createRepository } = await import('./src/db.js');
       const { defaultCurrency } = await import('./src/preferences.js');
       const archive = await openDatabase();
       try {
@@ -1246,36 +1385,43 @@ test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e a
           request.onsuccess = () => resolve(request.result?.value);
           request.onerror = () => reject(request.error);
         });
-        return { rotation, currency: defaultCurrency(), schema: archive.version };
+        const sync = createRepository(archive).sync;
+        return { rotation, currency: defaultCurrency(), schema: archive.version, queue: await sync?.queued() ?? [], binding: await sync?.binding() ?? null };
       } finally { archive.close(); }
     });
     const before = await repositoryState(page, true);
     const beforeSettings = await settingsState();
     assert.ok(beforeSettings.rotation > 0);
+    assert.equal(Boolean(beforeSettings.queue.length), alreadyLinked);
     assert.ok(Object.values(before).every(rows => rows.length > 0));
     const manifestBefore = await page.evaluate(async () => (await fetch('./manifest.webmanifest')).json());
-    const blocker = await context.newPage();
-    await blocker.goto(release.url);
-    await heading(blocker, 'I miei viaggi');
-    await blocker.evaluate(() => new Promise((resolve, reject) => {
-      const request = indexedDB.open('ithaca-next', 2);
-      request.onsuccess = () => { window.upgradeBlocker = request.result; resolve(); };
-      request.onerror = () => reject(request.error);
-    }));
+    let blocker;
+    if (!alreadyLinked) {
+      blocker = await context.newPage();
+      await blocker.goto(release.url);
+      await heading(blocker, 'I miei viaggi');
+      await blocker.evaluate(() => new Promise((resolve, reject) => {
+        const request = indexedDB.open('ithaca-next', 2);
+        request.onsuccess = () => { window.upgradeBlocker = request.result; resolve(); };
+        request.onerror = () => reject(request.error);
+      }));
+    }
     latest = true;
     await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
     await button(page, 'Aggiorna').waitFor(waitOptions);
     await Promise.all([page.waitForEvent('load', { timeout: 20_000 }), button(page, 'Aggiorna').click()]);
-    await page.getByText('Chiudi le altre schede di Ithaca Next per completare l’aggiornamento dell’archivio.').waitFor(waitOptions);
-    assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'blocked');
-    await blocker.close();
+    if (blocker) {
+      await page.getByText('Chiudi le altre schede di Ithaca Next per completare l’aggiornamento dell’archivio.').waitFor(waitOptions);
+      assert.equal(await page.locator('html').getAttribute('data-ithaca-startup'), 'blocked');
+      await blocker.close();
+    }
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '2.0.1');
+    assert.equal(await versionShown(), '2.0.2');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');
     assert.deepEqual(await repositoryState(page, true), before);
-    assert.equal(beforeSettings.schema, 2);
+    assert.equal(beforeSettings.schema, alreadyLinked ? 3 : 2);
     assert.deepEqual(await settingsState(), { ...beforeSettings, schema: 3 });
     const offline = await page.evaluate(async () => {
       const manifest = await (await fetch('./manifest.webmanifest')).json();
@@ -1302,4 +1448,4 @@ test('Edge · Aggiornamento reale da 1.0.2, confronto integrale di IndexedDB e a
     await page.getByRole('textbox', { name: 'Testo della nota' }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); await release.close(); }
-});
+}

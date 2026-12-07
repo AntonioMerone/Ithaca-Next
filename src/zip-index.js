@@ -8,7 +8,7 @@ const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLen
 const read = async (archive, start, end) => new Uint8Array(await archive.slice(start, end).arrayBuffer());
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const failed = 'Struttura ZIP non valida o non supportata.';
-const allowed = /^(?:manifest\.json|data\.json|(?:(?:parts\/)?(?:files|covers)\/[a-zA-Z0-9_-]{1,120}\.(?:pdf|jpg|png|webp|heic|heif))(?:\/[0-9]{1,16})?)$/;
+const allowed = /^(?:manifest\.json|data\.json|(?:(?:parts\/)?(?:files|covers)\/[a-zA-Z0-9_-]{1,120}\.(?:pdf|jpg|png|webp|heic|heif|bin))(?:\/[0-9]{1,16})?)$/;
 const compressedBudget = 64 * 1024 * 1024;
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
   for (let bit = 0; bit < 8; bit++) i = i & 1 ? 0xedb88320 ^ (i >>> 1) : i >>> 1;
@@ -53,7 +53,8 @@ export async function inspectZip(archive) {
       !entries.has(name), 'Percorso duplicato o non consentito nel backup.');
     const max = name === 'manifest.json' ? manifestMax : name === 'data.json' ? limits.json : name.startsWith('covers/') ? limits.cover : classicZipMax;
     if (method === 8) expanded += size;
-    requireValue(size > 0 && size <= max && expanded <= compressedBudget, 'Dimensioni dichiarate o decompressione ZIP oltre i limiti di sicurezza.');
+    requireValue((size > 0 || /^(?:parts\/)?files\//.test(name)) && size <= max && expanded <= compressedBudget,
+      'Dimensioni dichiarate o decompressione ZIP oltre i limiti di sicurezza.');
     entries.set(name, { name, flags, method, crc, packed, size, local, offset });
     index = headerEnd;
   }

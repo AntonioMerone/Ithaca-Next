@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 export function simulatedDrive() {
   const files = new Map();
@@ -10,11 +11,13 @@ export function simulatedDrive() {
   let corruptDownload;
   let quota;
   let revoke;
+  let rejectChanges;
   const origin = 'https://www.googleapis.com';
   const nextId = () => 'synthetic-' + ++serial;
   const meta = file => file?.metadata;
   const save = (metadata, content) => {
-    const file = { metadata: { ...metadata, ...(content ? { size: String(content.length) } : {}) }, content };
+    const file = { metadata: { ...metadata, ...(content ? { size: String(content.length),
+      sha256Checksum: createHash('sha256').update(content).digest('hex') } : {}) }, content };
     files.set(metadata.id, file);
     changes.push({ file: file.metadata, fileId: metadata.id });
     return file.metadata;
@@ -39,6 +42,7 @@ export function simulatedDrive() {
     if (path.endsWith('/generateIds')) return send({ ids: [nextId()] });
     if (path.endsWith('/startPageToken')) return send({ startPageToken: String(changes.length) });
     if (path === '/drive/v3/changes') {
+      if (rejectChanges) return error(403, 'insufficientPermissions');
       const start = Number(url.searchParams.get('pageToken'));
       const next = Math.min(changes.length, start + 2);
       return send({ changes: changes.slice(start, next), ...(next < changes.length ? { nextPageToken: String(next) } : { newStartPageToken: String(next) }) });
@@ -61,6 +65,11 @@ export function simulatedDrive() {
     }
     if (path.startsWith('/upload/') && method === 'POST') {
       if (quota) return error(403, 'storageQuotaExceeded');
+      if (url.searchParams.get('uploadType') === 'multipart') {
+        const info = JSON.parse(/\r\n\r\n(\{.*\})\r\n--/.exec(request.postData())[1]);
+        if (files.has(info.id)) return error(409, 'alreadyExists');
+        return send(save(info, Buffer.alloc(0)));
+      }
       const info = request.postDataJSON();
       if (files.has(info.id)) return error(409, 'alreadyExists');
       const id = nextId();
@@ -84,7 +93,11 @@ export function simulatedDrive() {
     const id = path.split('/').at(-1);
     const file = files.get(id);
     if (!file) return error(404, 'notFound');
-    if (method === 'PATCH') return send(save({ ...file.metadata, ...request.postDataJSON() }, file.content));
+    if (method === 'PATCH') {
+      const metadata = { ...file.metadata, ...request.postDataJSON() };
+      if (url.searchParams.has('addParents')) metadata.parents = [url.searchParams.get('addParents')];
+      return send(save(metadata, file.content));
+    }
     if (url.searchParams.get('alt') === 'media') {
       if (failDownload === file.metadata.appProperties.kind) { failDownload = undefined; return route.abort('failed'); }
       if (corruptDownload === file.metadata.appProperties.kind) {
@@ -115,6 +128,16 @@ export function simulatedDrive() {
     interruptDownload(kind) { failDownload = kind; },
     corruptDownload(kind) { corruptDownload = kind; },
     exhaustQuota(value) { quota = value; },
+    failChanges(value) { rejectChanges = value; },
+    placeInLegacyImages(assetId) {
+      const file = files.get(assetId);
+      const documents = files.get(file.metadata.parents[0]).metadata;
+      const { ithaca, archive, trip } = documents.appProperties;
+      const folder = save({ id: nextId(), name: 'Immagini', mimeType: 'application/vnd.google-apps.folder', parents: documents.parents,
+        appProperties: { ithaca, archive, trip, kind: 'images' } });
+      save({ ...file.metadata, parents: [folder.id] }, file.content);
+      return folder.id;
+    },
     revoke(value) { revoke = value; }
   };
 }

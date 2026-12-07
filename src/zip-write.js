@@ -42,12 +42,12 @@ export function zipWriter() {
   return {
     async add(name, blob, progress = () => {}) {
       size += entryBytes(name, blob.size);
-      requireValue(blob.size > 0 && size <= classicZipMax && ++entries <= limits.entries, 'L’archivio richiede l’esportazione in più parti.');
+      requireValue(size <= classicZipMax && ++entries <= limits.entries, 'L’archivio richiede l’esportazione in più parti.');
       const file = new ZipPassThrough(name);
       const hash = fingerprint();
       zip.add(file);
       payload = blob;
-      for (let start = 0; start < blob.size; start += block) {
+      for (let start = 0; start === 0 || start < blob.size; start += block) {
         const end = Math.min(start + block, blob.size);
         const bytes = new Uint8Array(await blob.slice(start, end).arrayBuffer());
         requireValue(bytes.length === end - start, 'Lettura incompleta di ' + name + '.');

@@ -1,4 +1,5 @@
-import { requireValue } from '../model.js';
+import { baseMime, binaryMime, requireValue } from '../model.js';
+import { digestBlob } from '../files.js';
 import { config } from './config.js';
 import { folderMime, property, quote, validDriveId } from './drive-client.js';
 import { validateOperation } from './operations.js';
@@ -9,15 +10,7 @@ const query = values => Object.entries(values).map(([key, value]) => property(ke
 const inFolder = id => quote(id) + ' in parents';
 const marked = (file, values) => !file.trashed && Object.entries(values).every(([key, value]) => file.appProperties?.[key] === value);
 const json = value => new Blob([JSON.stringify(value)], { type: 'application/json' });
-
-export async function digestBlob(blob) {
-  const { fingerprint, fingerprintHex } = await import('../zip-write.js');
-  const hash = fingerprint();
-  for (let offset = 0; offset < blob.size; offset += config.chunk) {
-    hash.update(new Uint8Array(await blob.slice(offset, offset + config.chunk).arrayBuffer()));
-  }
-  return fingerprintHex(hash);
-}
+const driveMime = value => baseMime(value).startsWith('application/vnd.google-apps.') ? binaryMime : baseMime(value);
 
 export const discover = drive => drive.list(query(tags('archive')) + ' and mimeType=' + quote(folderMime));
 
@@ -42,32 +35,87 @@ export function createArchive(drive, storage, root, account) {
     await storage.saveLink(cacheKey(key), id);
     return id;
   }
-  async function folder(name, appProperties, key, parent, allowCreate = true) {
-    if (cachedFolders.has(key)) return cachedFolders.get(key);
-    const search = query(appProperties) + ' and mimeType=' + quote(folderMime) + (parent ? ' and ' + inFolder(parent) : '');
-    const matches = await drive.list(search);
-    if (matches.length > 1) throw new Error('Più cartelle Drive corrispondono allo stesso archivio o viaggio. Apri Drive e verifica le cartelle prima di riprovare.');
-    if (matches.length === 0 && !allowCreate) throw new Error('La cartella del viaggio non è accessibile su Drive. Verifica che non sia nel cestino.');
-    const saved = await storage.link(cacheKey(key));
-    requireValue(!saved?.confirmed || matches.some(file => file.id === saved.remoteId), 'Una cartella Drive già associata non è accessibile. Controlla il cestino e i permessi.');
-    let remote = matches[0];
-    if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
-    if (parent && remote.name !== name) remote = await drive.rename(remote.id, name);
-    await storage.saveLink(cacheKey(key), remote.id, true);
-    cachedFolders.set(key, remote.id);
+  async function folder(name, appProperties, key, parent, rename = true) {
+    let remote = cachedFolders.get(key);
+    if (!remote) {
+      const search = query(appProperties) + ' and mimeType=' + quote(folderMime) + (parent ? ' and ' + inFolder(parent) : '');
+      const matches = await drive.list(search);
+      requireValue(matches.length <= 1, 'Più cartelle Drive corrispondono allo stesso archivio o viaggio. Apri Drive e verifica le cartelle prima di riprovare.');
+      const saved = await storage.link(cacheKey(key));
+      remote = matches[0];
+      if (saved?.confirmed) {
+        requireValue(!remote || remote.id === saved.remoteId, 'È comparsa una cartella diversa da quella associata al viaggio.');
+        remote ??= await drive.get(saved.remoteId);
+        requireValue(marked(remote, appProperties) && remote.mimeType === folderMime && (!parent || remote.parents?.includes(parent)),
+          'Una cartella Drive associata è stata spostata o non è accessibile. Controlla il cestino e i permessi.');
+      }
+      if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
+      await storage.saveLink(cacheKey(key), remote.id, true);
+    }
+    if (parent && rename && remote.name !== name) remote = await drive.rename(remote.id, name);
+    cachedFolders.set(key, remote);
     return remote.id;
   }
-  async function structures(tripId, name) {
-    const trip = await folder(name, fileTag('trip', tripId), tripId, root);
-    const result = { trip };
-    for (const [kind, label] of [['operations', '_sync'], ['documents', 'Documenti'], ['images', 'Immagini']]) {
-      result[kind] = await folder(label, fileTag(kind, tripId), tripId + '/' + kind, trip);
-    }
-    return result;
+  async function structures(op, rename) {
+    const trip = await storage.trip(op.tripId);
+    const tripEvent = op.events.find(event => event.store === 'trips');
+    const name = trip?.name ?? tripEvent?.after?.name ?? tripEvent?.before?.name ?? await storage.lastTripName(op.tripId);
+    requireValue(name, 'Il nome del viaggio in attesa non è disponibile.');
+    const parent = await folder(name, fileTag('trip', op.tripId), op.tripId, root, rename);
+    return {
+      trip: parent,
+      documents: await folder('Documenti', fileTag('documents', op.tripId), op.tripId + '/documents', parent),
+      operations: await folder('_sync', fileTag('operations', op.tripId), op.tripId + '/operations', parent)
+    };
+  }
+
+  async function moveAsset(file, trip, documents) {
+    if (file.parents?.includes(documents)) return file;
+    const from = file.parents?.[0];
+    requireValue(validDriveId(from), 'La cartella originale dell’allegato non è disponibile.');
+    const source = await drive.get(from);
+    requireValue(marked(source, fileTag('images', trip.appProperties.trip)) && source.parents?.includes(trip.id),
+      'Allegato spostato fuori dalle cartelle di Ithaca. Verifica la posizione su Drive.');
+    const moved = await drive.move(file.id, from, documents);
+    requireValue(moved.id === file.id && moved.parents?.includes(documents), 'Spostamento dell’allegato non confermato da Drive.');
+    return moved;
+  }
+
+  async function verifyBytes(file, size, sha) {
+    requireValue(file.size != null && Number(file.size) === size, 'Dimensione dell’allegato Drive non corrispondente.');
+    const checked = file.sha256Checksum || await digestBlob(await drive.download(file.id, size));
+    requireValue(checked === sha, 'L’impronta dell’allegato Drive non corrisponde.');
   }
 
   return {
     createRoot: () => folder(config.rootName, tags('archive'), 'archive'),
+    provision: op => structures(op, false),
+    async reconcileFolders({ migrateAgain = false } = {}) {
+      const trips = await drive.list(query(tags('trip', scope)) + ' and ' + inFolder(root) + ' and mimeType=' + quote(folderMime));
+      const documents = await drive.list(query(tags('documents', scope)) + ' and mimeType=' + quote(folderMime));
+      const byTrip = new Map();
+      for (const trip of trips) {
+        const id = trip.appProperties.trip;
+        requireValue(!byTrip.has(id), 'Più cartelle Drive corrispondono allo stesso viaggio.');
+        byTrip.set(id, trip);
+      }
+      for (const [id, trip] of byTrip) {
+        const existing = await storage.link(cacheKey(id));
+        requireValue(!existing?.confirmed || existing.remoteId === trip.id, 'La cartella Drive del viaggio non corrisponde a quella associata.');
+        await storage.saveLink(cacheKey(id), trip.id, true);
+        const found = documents.filter(file => file.appProperties.trip === id && file.parents?.includes(trip.id));
+        requireValue(found.length <= 1, 'Più cartelle Documenti appartengono allo stesso viaggio.');
+        if (!found.length) continue;
+        const target = found[0].id;
+        const layout = cacheKey(id + '/layout');
+        if (!migrateAgain && (await storage.link(layout))?.remoteId === target) continue;
+        const legacy = await drive.list(query(fileTag('images', id)) + ' and ' + inFolder(trip.id));
+        for (const source of legacy) {
+          for (const file of await drive.list(query(fileTag('asset', id)) + ' and ' + inFolder(source.id))) await moveAsset(file, trip, target);
+        }
+        await storage.saveLink(layout, target, true);
+      }
+    },
     listOperations: () => drive.list(query(tags('operation', scope))),
     isOperation: file => marked(file, tags('operation', scope)),
     async readOperation(file) {
@@ -79,12 +127,8 @@ export function createArchive(drive, storage, root, account) {
       requireValue(op.id === file.appProperties.logical && op.tripId === file.appProperties.trip, 'Identificativo dell’operazione Drive non corrispondente.');
       return op;
     },
-    async push(op) {
-      const trip = await storage.trip(op.tripId);
-      const tripEvent = op.events.find(event => event.store === 'trips');
-      const name = trip?.name ?? tripEvent?.after?.name ?? tripEvent?.before?.name ?? await storage.lastTripName(op.tripId);
-      requireValue(name, 'Il nome del viaggio in attesa non è disponibile.');
-      const folders = await structures(op.tripId, name);
+    async push(op, progress = () => {}) {
+      const folders = await structures(op, true);
       const events = [];
       for (const event of op.events) {
         let next = event;
@@ -95,15 +139,19 @@ export function createArchive(drive, storage, root, account) {
           if (blob || !descriptor) {
             requireValue(blob && blob.size === row.size && blob.type === row.mime, 'Il contenuto originale di un allegato in attesa non è disponibile.');
             const sha = await digestBlob(blob);
+            requireValue(!row.sha256 || row.sha256 === sha, 'Impronta del documento locale non corrispondente.');
             if (descriptor?.sha !== sha) {
-              const parent = folders[event.store === 'covers' || row.mime.startsWith('image/') ? 'images' : 'documents'];
+              const parent = folders.documents;
               const appProperties = fileTag('asset', op.tripId, { logical: row.id, sha });
-              const existing = await drive.list(query(appProperties) + ' and ' + inFolder(parent));
+              const existing = await drive.list(query(appProperties));
               requireValue(existing.length <= 1, 'Sono presenti più copie Drive dello stesso allegato.');
-              const file = existing[0] ?? await drive.upload({ id: await plannedId('asset/' + row.id + '/' + sha),
-                name: row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1], mimeType: row.mime,
-                parents: [parent], appProperties }, blob);
-              requireValue(Number(file.size) === row.size && file.mimeType === row.mime, 'L’allegato presente su Drive non è compatibile.');
+              const name = row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1];
+              progress(row, 0, row.size);
+              const file = existing.length ? await moveAsset(existing[0], cachedFolders.get(op.tripId), parent) :
+                await drive.upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
+                  parents: [parent], appProperties }, blob, (sent, total) => progress(row, sent, total));
+              requireValue(file.mimeType === driveMime(row.mime), 'Il tipo dell’allegato su Drive non corrisponde.');
+              await verifyBytes(file, row.size, sha);
               descriptor = { remoteId: file.id, sha, size: row.size, mime: row.mime };
             }
           }
@@ -122,7 +170,7 @@ export function createArchive(drive, storage, root, account) {
     async fetchAsset(asset) {
       const file = await drive.get(asset.remoteId);
       requireValue(marked(file, fileTag('asset', asset.tripId, { logical: asset.id, sha: asset.sha })) &&
-        file.mimeType === asset.mime && Number(file.size) === asset.size, 'I metadati dell’allegato Drive non corrispondono.');
+        file.mimeType === driveMime(asset.mime) && file.size != null && Number(file.size) === asset.size, 'I metadati dell’allegato Drive non corrispondono.');
       const bytes = await drive.download(file.id, asset.size);
       requireValue(bytes.size === asset.size && await digestBlob(bytes) === asset.sha, 'L’impronta dell’allegato Drive non corrisponde.');
       return bytes.slice(0, bytes.size, asset.mime);
@@ -136,17 +184,32 @@ export async function runProbe(drive, parentId) {
     id: await drive.generateId(), name: 'ITHACA — Collaudo sintetico', appProperties: tree
   });
   requireValue(marked(folder, tree) && folder.mimeType === folderMime, 'Questa cartella non appartiene a un collaudo sintetico.');
-  const tripTag = tags('probe-trip', { probe: folder.id });
-  const trip = parentId ? (await drive.list(query(tripTag) + ' and ' + inFolder(folder.id)))[0] : await drive.createFolder({
-    id: await drive.generateId(), name: 'Viaggio sintetico', parents: [folder.id], appProperties: tripTag
-  });
-  requireValue(trip, 'Viaggio sintetico non trovato.');
-  for (const [name, blob] of [['prova.json', json({ synthetic: true })], ['prova.txt', new Blob(['Documento di prova Ithaca'], { type: 'text/plain' })]]) {
-    const mark = tags('probe-file', { probe: folder.id, logical: name });
-    const file = parentId ? (await drive.list(query(mark) + ' and ' + inFolder(trip.id)))[0] : await drive.upload({
-      id: await drive.generateId(), name, mimeType: blob.type, parents: [trip.id], appProperties: mark
-    }, blob);
-    requireValue(file && await digestBlob(await drive.download(file.id, blob.size)) === await digestBlob(blob), 'Lettura della prova Drive non riuscita.');
+  async function child(kind, name, parent) {
+    const appProperties = tags(kind, { probe: folder.id });
+    if (!parentId) return drive.createFolder({ id: await drive.generateId(), name, parents: [parent], appProperties });
+    const matches = await drive.list(query(appProperties) + ' and ' + inFolder(parent));
+    requireValue(matches.length === 1 && matches[0].mimeType === folderMime, 'Cartella di prova mancante o duplicata: ' + name + '.');
+    return matches[0];
   }
-  return folder.id;
+  const trip = await child('probe-trip', 'Viaggio sintetico', folder.id);
+  const documents = await child('probe-documents', 'Documenti', trip.id);
+  const operations = await child('probe-operations', '_sync', trip.id);
+  const examples = [
+    [operations, 'prova.json', json({ synthetic: true })],
+    [documents, 'prova.txt', new Blob(['Documento di prova Ithaca'], { type: 'text/plain' })],
+    [documents, 'prova.csv', new Blob(['viaggio,stato\nIthaca,prova\n'], { type: 'text/csv' })],
+    [documents, 'originale', new Blob([new Uint8Array([0, 3, 5, 255])], { type: binaryMime })]
+  ];
+  const files = [];
+  for (const [parent, name, blob] of examples) {
+    const appProperties = tags('probe-file', { probe: folder.id, logical: name });
+    const matches = parentId ? await drive.list(query(appProperties) + ' and ' + inFolder(parent.id)) : [await drive.upload({
+      id: await drive.generateId(), name, mimeType: blob.type, parents: [parent.id], appProperties
+    }, blob)];
+    const sha = await digestBlob(blob);
+    requireValue(matches.length === 1 && await digestBlob(await drive.download(matches[0].id, blob.size)) === sha,
+      'Originale sintetico mancante, duplicato o con impronta diversa: ' + name + '.');
+    files.push({ name, id: matches[0].id, sha });
+  }
+  return { root: folder.id, trip: trip.id, documents: documents.id, operations: operations.id, files };
 }

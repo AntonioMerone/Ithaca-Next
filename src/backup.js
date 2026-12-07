@@ -1,19 +1,18 @@
-import { recordStores, validateGraph, limits, requireValue, newId, inspectFile } from './model.js';
+import { recordStores, validateGraph, limits, requireValue, newId, inspectFile, validSha256 } from './model.js';
 import { inspectZip, extractEntry } from './zip-index.js';
 import { fingerprint, fingerprintHex, fitsSingleZip, manifestMax, zipWriter } from './zip-write.js';
 
 const kind = 'ithaca-next-backup';
 const extensions = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif' };
-const blobPath = (row, store) => store + '/' + row.id + '.' + extensions[row.mime];
+const blobPath = (row, store) => store + '/' + row.id + '.' + (extensions[row.mime] ?? 'bin');
 const jsonBlob = value => new Blob([JSON.stringify(value)], { type: 'application/json' });
-const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const partMax = 64 * 1024 * 1024;
 const partsMax = 10_000;
 
 function describeAssets(records) {
   const list = [...records.files.map(row => ['files', row]), ...records.covers.map(row => ['covers', row])];
   requireValue(new Set(list.map(([, row]) => row.id)).size === list.length, 'Identificativo di file o copertina duplicato.');
-  return list.map(([store, row]) => ({ path: blobPath(row, store), size: row.size, row }));
+  return list.map(([store, row]) => ({ path: blobPath(row, store), size: row.size, row, cover: store === 'covers' }));
 }
 
 export function prepareBackup(snapshot, tripId) {
@@ -41,7 +40,7 @@ function byteProgress(progress, total) {
   let written = 0;
   return size => {
     written += size;
-    progress('Creazione archivio', 0.97 * written / total);
+    progress('Creazione archivio', total ? 0.97 * written / total : 0);
   };
 }
 
@@ -52,8 +51,10 @@ async function writeManifest(writer, manifest) {
 }
 
 async function checkAsset(asset) {
-  requireValue(await inspectFile(asset.blob, asset.row.mime), 'File illeggibile: ' + (asset.row.name ?? asset.path) + '.');
+  requireValue(!asset.cover || await inspectFile(asset.blob, asset.row.mime), 'Copertina illeggibile: ' + asset.path + '.');
 }
+
+const checkDigest = (row, digest) => requireValue(!row.sha256 || row.sha256 === digest, 'Impronta del documento originale non corrispondente.');
 
 export async function writeSingleBackup(backup, progress = () => {}) {
   requireValue(backup.single, 'L’archivio richiede l’esportazione in più parti.');
@@ -64,6 +65,7 @@ export async function writeSingleBackup(backup, progress = () => {}) {
   for (const asset of assets) {
     await checkAsset(asset);
     impronte[asset.path] = await writer.add(asset.path, asset.blob, update);
+    checkDigest(asset.row, impronte[asset.path]);
   }
   await writeManifest(writer, { ...manifest, versione: 1, impronte });
   const zip = writer.finish();
@@ -78,7 +80,8 @@ function partition(assets, capacity, max = partsMax - 1) {
   let remaining = 0;
   let group;
   for (const asset of assets) {
-    for (let offset = 0; offset < asset.size;) {
+    let offset = 0;
+    do {
       if (!remaining || group.length === limits.entries - 1) {
         requireValue(groups.length < max, 'Parti del backup mancanti o oltre il limite di sicurezza.');
         groups.push(group = []);
@@ -88,7 +91,7 @@ function partition(assets, capacity, max = partsMax - 1) {
       group.push({ asset, path: 'parts/' + asset.path + '/' + offset, offset, size });
       offset += size;
       remaining -= size;
-    }
+    } while (offset < asset.size);
   }
   return groups;
 }
@@ -121,8 +124,12 @@ export function splitBackup(backup, capacity = partMax) {
         const group = groups[number - 2];
         const update = byteProgress(progress, group.reduce((sum, piece) => sum + piece.size, 0));
         for (const { asset, path, offset, size } of group) {
-          if (!offset) await checkAsset(asset);
+          if (!offset) {
+            await checkAsset(asset);
+            if (asset.row.sha256 && size !== asset.size) checkDigest(asset.row, await hashData(asset.blob));
+          }
           manifest.impronte[path] = await writer.add(path, asset.blob.slice(offset, offset + size), update);
+          if (size === asset.size) checkDigest(asset.row, manifest.impronte[path]);
         }
       }
       dataHash ??= await hashData(backup.data);
@@ -147,7 +154,7 @@ async function openZip(file) {
 
 async function verified({ file, entries, manifest }, path, mime, size, stored = false, onBytes = () => {}) {
   const entry = entries.get(path);
-  requireValue(entry && Object.hasOwn(manifest.impronte, path) && validHash(manifest.impronte[path]), 'File non presente nell’archivio: ' + path + '.');
+  requireValue(entry && Object.hasOwn(manifest.impronte, path) && validSha256(manifest.impronte[path]), 'File non presente nell’archivio: ' + path + '.');
   requireValue((size == null || entry.size === size) && (!stored || entry.method === 0), 'Dimensione o compressione inattesa: ' + path + '.');
   const digest = fingerprint();
   const bytes = await extractEntry(file, entry, mime, chunk => { digest.update(chunk); onBytes(chunk.length); });
@@ -177,12 +184,13 @@ async function readSingle(zip, progress) {
   const blobs = new Map();
   const total = assets.reduce((sum, asset) => sum + asset.size, 0);
   let checked = 0;
-  for (const { row, path, size } of assets) {
+  for (const { row, path, size, cover } of assets) {
     const blob = await verified(zip, path, row.mime, size, false, amount => {
       checked += amount;
-      progress('Verifica dei file', checked / total);
+      progress('Verifica dei file', total ? checked / total : 1);
     });
-    requireValue(await inspectFile(blob, row.mime), 'Documento o copertina non validi.');
+    requireValue(!cover || await inspectFile(blob, row.mime), 'Copertina non valida.');
+    checkDigest(row, zip.manifest.impronte[path]);
     blobs.set(row.id, blob);
   }
   return { ...remapBackup(raw, blobs), report: { version: 1, type: 'ZIP Ithaca Next', issues: [] } };
@@ -194,7 +202,7 @@ async function readParts(zips, progress) {
   const { id, totale, capacita, dati } = first.manifest;
   requireValue(totale === zips.length, 'Seleziona tutte le parti del backup in un’unica operazione.');
   requireValue(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,120}$/.test(id) && Number.isInteger(capacita) &&
-    capacita >= 262_144 && capacita <= partMax && validHash(dati), 'Indice del backup in parti non valido.');
+    capacita >= 262_144 && capacita <= partMax && validSha256(dati), 'Indice del backup in parti non valido.');
   const indexed = new Map();
   for (const zip of zips) {
     const m = zip.manifest;
@@ -221,11 +229,12 @@ async function readParts(zips, progress) {
     progress('Verifica delle parti', (idx + 1) / groups.length);
   }
   const blobs = new Map();
-  for (const { row } of assets) {
+  for (const { row, cover } of assets) {
     const pieces = chunks.get(row.id);
     requireValue(pieces?.length, 'Documento mancante nel backup.');
     const blob = pieces.length === 1 ? pieces[0] : new Blob(pieces, { type: row.mime });
-    requireValue(blob.size === row.size && await inspectFile(blob, row.mime), 'Documento o copertina non validi.');
+    requireValue(blob.size === row.size && (!cover || await inspectFile(blob, row.mime)), 'Documento o copertina non validi.');
+    if (row.sha256) checkDigest(row, await hashData(blob));
     blobs.set(row.id, blob);
   }
   return { ...remapBackup(raw, blobs), report: { version: 2, type: 'ZIP Ithaca Next in più parti', issues: [] } };

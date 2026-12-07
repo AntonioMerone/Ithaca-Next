@@ -180,16 +180,32 @@ export function createSyncStorage(transact, stores, changed) {
       if (binding) await t.put('syncState', { ...binding, ...value });
     }),
     async stats() {
-      return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'trips', 'files', 'covers', 'blobs'], async t => {
+      return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
         const binding = await state(t);
-        if (!binding) return { binding, queue: [], conflicts: [], missing: [], trips: [], imports: [], waiting: 0 };
-        const [queue, conflicts, assets, trips, imports, states] = await Promise.all([
-          t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState')
+        if (!binding) return { binding, queue: [], conflicts: [], missing: [], trips: [], documents: [], imports: [], waiting: 0 };
+        const [queue, conflicts, assets, trips, imports, states, files, covers] = await Promise.all([
+          t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState'),
+          t.all('files'), t.all('covers')
         ]);
+        const confirmed = new Set(assets.map(asset => asset.id));
+        const inTrip = new Map(trips.map(trip => [trip.id, { trip, local: 0, confirmed: 0, pending: 0 }]));
         const missing = [];
-        for (const asset of assets) if (await t.get(asset.store, asset.id) && !await t.get('blobs', asset.id)) missing.push(asset.id);
+        for (const row of files) {
+          const doc = inTrip.get(row.tripId);
+          if (!doc) continue;
+          const local = await t.has('blobs', row.id);
+          if (local) doc.local++;
+          if (confirmed.has(row.id)) { doc.confirmed++; if (!local) missing.push(row.id); }
+          else if (local && !imports?.value.includes(row.tripId)) doc.pending++;
+        }
+        for (const cover of covers) if (confirmed.has(cover.id) && !await t.has('blobs', cover.id)) missing.push(cover.id);
+        const documents = [...inTrip.values()];
+        for (const doc of documents) {
+          const link = await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
+          if (link?.confirmed) doc.folder = link.remoteId;
+        }
         const waiting = states.filter(row => row.id.startsWith('waiting/')).reduce((sum, row) => sum + row.value, 0);
-        return { binding, queue, conflicts, missing, trips, imports: imports?.value ?? [], waiting };
+        return { binding, queue, conflicts, missing, trips, documents, imports: imports?.value ?? [], waiting };
       });
     },
     async acceptImports() {
@@ -281,7 +297,8 @@ export function createSyncStorage(transact, stores, changed) {
             events.push({ store, id: value.id, before: value, after: null });
           }
         } else if (conflict.field === '$asset') {
-          events.push({ store, id, before, after: stamp(before), resolve: [conflict.field], asset: variantValue });
+          const after = store === 'files' ? stamp({ ...before, sha256: variantValue.sha }) : stamp(before);
+          events.push({ store, id, before, after, resolve: [conflict.field], asset: variantValue });
         } else if (conflict.field === '$record' && variantValue === null) {
           events.push({ store, id, before, after: null });
           const cascade = store === 'trips' ? sharedStores.slice(1) : store === 'items' ? ['files'] : [];
