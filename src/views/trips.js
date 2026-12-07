@@ -134,6 +134,9 @@ export function home(ctx) {
           el('span', { class: 'orbit orbit-three' }), el('span', { class: 'welcome-emblem' }, icon('compass', 64))),
         el('div', { class: 'welcome-copy' }, el('h2', {}, 'Il tuo prossimo viaggio'),
           muted('Riunisci itinerario, note, spese e documenti in un unico posto.'),
+          ctx.sync.current.mode !== 'local' && !ctx.sync.current.binding && !ctx.sync.current.authorized &&
+            toolbar(nav('Collega Google Drive', '/settings/drive', { class: 'button primary', icon: 'cloud' }),
+              action('Continua in locale', () => ctx.run(async () => { await ctx.sync.setMode('local'); ctx.redraw(); }), { class: 'secondary' })),
           toolbar(nav('Nuovo viaggio', '/new-trip', { class: 'button primary', icon: 'plus' }),
             nav('Importa un backup', '/settings/backup', { class: 'button secondary', icon: 'upload' })))) )];
   }
@@ -286,7 +289,7 @@ export function summary(ctx, notes) {
     tripHero(ctx, trip),
     ctx.sync.canShare(trip.id) && toolbar(action('Condividi viaggio', () => shareTrip(ctx, trip), { icon: 'share' })),
     ctx.sync.guest(trip.id) && muted(ctx.sync.current.guestErrors[trip.id] ??
-      (ctx.sync.guest(trip.id).revoked ? 'L’accesso remoto al viaggio è stato revocato.' : 'Viaggio condiviso')),
+      (ctx.sync.guest(trip.id).legacy ? 'Chiedi al proprietario il nuovo link Google Drive per sincronizzare il viaggio.' : 'Viaggio condiviso')),
     nav([dateCard('Partenza', trip.startDate), dateCard('Ritorno', trip.endDate),
       el('span', { class: 'date-edit' }, icon('edit', 18), trip.startDate && trip.endDate ? 'Modifica date' : 'Aggiungi date')], path('edit'),
     { class: 'panel date-panel' }),

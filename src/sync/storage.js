@@ -16,8 +16,37 @@ export function createSyncStorage(transact, stores, changed) {
   const state = t => t.get('syncState', 'binding');
   const guestState = (t, id) => t.get('syncState', 'guest/' + id);
   const guestRows = async t => (await t.all('syncState')).filter(row => row.id.startsWith('guest/'));
+  const accountKey = id => 'drive-account/' + id;
+  const ownerKey = id => 'drive-trip/' + id;
+  const ownerOf = async (t, id) => (await t.get('syncState', ownerKey(id)))?.value;
+  const assign = (t, trip, account) => t.put('syncState', { id: ownerKey(trip), value: account });
+  const savedAccount = async (t, id) => (await t.get('syncState', accountKey(id)))?.value;
+  const saveAccount = (t, binding) => t.put('syncState', { id: accountKey(binding.account.id), value: binding });
   const history = (t, tripId) => t.by('syncLog', 'tripId', tripId);
   const uploadMark = (id, assetId) => id + '/' + assetId;
+
+  async function migrate(t) {
+    if (await t.get('syncState', 'direct-drive-v3')) return;
+    const binding = await state(t);
+    const guests = await guestRows(t);
+    const guestIds = new Set(guests.map(row => row.value.trip));
+    if (binding) {
+      await saveAccount(t, binding);
+      const localImports = new Set((await t.get('syncState', 'imports'))?.value ?? []);
+      const ids = new Set([...(await t.all('trips')).map(trip => trip.id), ...(await t.all('syncQueue')).map(op => op.tripId)]);
+      for (const id of ids) if (!guestIds.has(id) && !localImports.has(id)) await assign(t, id, binding.account.id);
+    }
+    for (const row of guests) {
+      if (!row.value.token) continue;
+      const { trip, root, device } = row.value;
+      await t.put('syncState', { id: row.id, value: { trip, root, device, legacy: true } });
+    }
+    for (const row of await t.all('syncState')) if (row.id.startsWith('owner-invite/')) await t.remove('syncState', row.id);
+    await t.remove('syncState', 'officialDevice');
+    const mode = (await t.get('syncState', 'driveMode'))?.value;
+    if (mode === 'official') await t.remove('syncState', 'driveMode');
+    await t.put('syncState', { id: 'direct-drive-v3', value: true });
+  }
 
   async function materialize(t, tripId, operations) {
     const projection = projectTrip(operations);
@@ -121,13 +150,22 @@ export function createSyncStorage(transact, stores, changed) {
   }
 
   async function bindArchive(t, value) {
+    await migrate(t);
     requireValue(!await state(t), 'Questo archivio è già associato a Google Drive.');
+    const initial = !(await t.all('syncState')).some(row => row.id.startsWith('drive-account/'));
     const binding = { id: 'binding', device: newId(), enabled: true, automatic: true, downloads: true, ...value };
     await t.add('syncState', binding);
-    for (const row of await t.all('trips')) if (!await guestState(t, row.id)) await stageTrip(t, binding, row.id);
+    await saveAccount(t, binding);
+    if (!initial) return;
+    for (const row of await t.all('trips')) {
+      if (await guestState(t, row.id)) continue;
+      await assign(t, row.id, binding.account.id);
+      await stageTrip(t, binding, row.id);
+    }
   }
 
   return {
+    migrate: () => write(migrate),
     capture(t, binding) {
       const staged = new Map();
       async function note(store, id, after) {
@@ -153,6 +191,7 @@ export function createSyncStorage(transact, stores, changed) {
           }
         },
         async commit(importing) {
+          await migrate(t);
           const groups = new Map();
           const pending = new Set((await t.get('syncState', 'imports'))?.value ?? []);
           for (const event of staged.values()) {
@@ -171,7 +210,12 @@ export function createSyncStorage(transact, stores, changed) {
             const guest = await guestState(t, tripId);
             requireValue(!guest || !events.some(event => event.store === 'trips' && !event.after),
               'Solo il proprietario può eliminare il viaggio condiviso.');
-            const target = guest?.value ?? binding;
+            let account = await ownerOf(t, tripId);
+            if (!guest && !account && binding && events.some(event => event.store === 'trips' && !event.before && event.after)) {
+              account = binding.account.id;
+              await assign(t, tripId, account);
+            }
+            const target = guest?.value ?? (account && (account === binding?.account.id ? binding : await savedAccount(t, account)));
             if (!target) continue;
             const saved = events.filter(event => !event.parents && event.after).map(event => event.after);
             await append(t, target, tripId, events, saved);
@@ -180,21 +224,29 @@ export function createSyncStorage(transact, stores, changed) {
       };
     },
     binding: () => read(['syncState'], state),
-    guests: () => read(['syncState'], async t => (await guestRows(t)).map(row => row.value)),
-    async joinGuest(value) {
+    ownerOf: trip => read(['syncState'], t => ownerOf(t, trip)),
+    async selectAccount(account) {
       await write(async t => {
-        const old = (await guestState(t, value.trip))?.value;
-        requireValue(old ? old.root === value.root : !await t.get('trips', value.trip) && !(await history(t, value.trip)).length,
-          'Il viaggio è già presente in un altro archivio di questo dispositivo.');
-        await t.put('syncState', { id: 'guest/' + value.trip, value: { ...value, device: old?.device ?? newId() } });
+        await migrate(t);
+        const current = await state(t);
+        if (current) await saveAccount(t, current);
+        const saved = await savedAccount(t, account.id);
+        if (saved) await t.put('syncState', { ...saved, account });
+        else await t.remove('syncState', 'binding');
+        await t.put('syncState', { id: 'directAccount', value: account });
+        await t.put('syncState', { id: 'driveMode', value: 'personal' });
       });
       changed();
     },
-    async revokeGuest(guest) {
+    guests: () => read(['syncState'], async t => (await guestRows(t)).map(row => row.value)),
+    async joinGuest(value) {
       await write(async t => {
-        const id = 'guest/' + guest.trip;
-        const current = (await guestState(t, guest.trip))?.value;
-        if (current?.token === guest.token) await t.put('syncState', { id, value: { ...current, revoked: true } });
+        await migrate(t);
+        const old = (await guestState(t, value.trip))?.value;
+        requireValue(old ? old.root === value.root && (!old.folder || old.folder === value.folder) :
+          !await t.get('trips', value.trip) && !(await history(t, value.trip)).length,
+          'Il viaggio è già presente in un altro archivio di questo dispositivo.');
+        await t.put('syncState', { id: 'guest/' + value.trip, value: { ...value, device: old?.device ?? newId() } });
       });
       changed();
     },
@@ -205,46 +257,43 @@ export function createSyncStorage(transact, stores, changed) {
         t.remove('syncState', 'owner-invite/' + trip));
       changed();
     },
-    async refreshOwnerInvites(values) {
-      await write(async t => {
-        const incoming = new Map(values.map(value => [value.trip, value]));
+    async refreshOwnerInvites(invites, account) {
+      const updated = await write(async t => {
+        const incoming = new Map(invites.map(invite => [invite.trip, invite]));
+        let modified = false;
         for (const row of await t.all('syncState')) {
-          if (!row.id.startsWith('owner-invite/')) continue;
-          if (incoming.get(row.value.trip)?.revision === row.value.revision) incoming.delete(row.value.trip);
-          else await t.remove('syncState', row.id);
+          if (!row.id.startsWith('owner-invite/') || await ownerOf(t, row.value.trip) !== account) continue;
+          const current = incoming.get(row.value.trip);
+          if (!current) { await t.remove('syncState', row.id); modified = true; }
+          else if (equal(current, row.value)) incoming.delete(row.value.trip);
         }
-        for (const value of incoming.values()) await t.put('syncState', { id: 'owner-invite/' + value.trip, value });
+        for (const invite of incoming.values()) {
+          if (await ownerOf(t, invite.trip) !== account) continue;
+          await t.put('syncState', { id: 'owner-invite/' + invite.trip, value: invite });
+          modified = true;
+        }
+        return modified;
       });
+      if (updated) changed();
     },
     async bind(value) {
       await write(t => bindArchive(t, value));
       changed();
     },
-    access: () => read(['syncState'], async t => ({ mode: (await t.get('syncState', 'driveMode'))?.value ?? 'official',
-      device: (await t.get('syncState', 'officialDevice'))?.value })),
+    access: () => read(['syncState'], async t => ({ mode: (await t.get('syncState', 'driveMode'))?.value === 'local' ? 'local' : 'personal',
+      account: (await t.get('syncState', 'directAccount'))?.value })),
     async setMode(mode) {
-      requireValue(['official', 'personal', 'local'].includes(mode), 'Scegli una modalità di archiviazione valida.');
+      requireValue(['personal', 'local'].includes(mode), 'Scegli una modalità di archiviazione valida.');
       await write(t => t.put('syncState', { id: 'driveMode', value: mode }));
       changed();
     },
-    async authorizeDevice(device) {
-      await write(async t => {
-        requireValue(((await t.get('syncState', 'driveMode'))?.value ?? 'official') === 'official', 'Seleziona prima l’archivio ufficiale.');
-        const binding = await state(t);
-        requireValue(!binding || binding.root === device.root && binding.account.id === device.account.id,
-          'Questo archivio locale è già associato a un altro Drive. Usa un profilo del browser separato per l’archivio ufficiale.');
-        if (binding) await t.put('syncState', { ...binding, enabled: true });
-        else await bindArchive(t, { root: device.root, account: device.account });
-        await t.put('syncState', { id: 'officialDevice', value: device });
-      });
-      changed();
-    },
-    forgetDevice: token => write(async t => {
-      if (token && (await t.get('syncState', 'officialDevice'))?.value.token === token) await t.remove('syncState', 'officialDevice');
-    }),
     update: value => write(async t => {
       const binding = await state(t);
-      if (binding) await t.put('syncState', { ...binding, ...value });
+      if (binding) {
+        const updated = { ...binding, ...value };
+        await t.put('syncState', updated);
+        await saveAccount(t, updated);
+      }
     }),
     async stats() {
       return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
@@ -254,32 +303,44 @@ export function createSyncStorage(transact, stores, changed) {
           t.all('files'), t.all('covers')
         ]);
         const confirmed = new Set(assets.map(asset => asset.id));
-        const inTrip = new Map(trips.map(trip => [trip.id, { trip, local: 0, confirmed: 0, pending: 0 }]));
+        const inTrip = new Map(trips.map(trip => [trip.id, { trip, local: 0, confirmed: 0, pending: 0, missing: 0 }]));
         const missing = [];
         for (const row of files) {
           const doc = inTrip.get(row.tripId);
           if (!doc) continue;
           const local = await t.has('blobs', row.id);
           if (local) doc.local++;
-          if (confirmed.has(row.id)) { doc.confirmed++; if (!local) missing.push(row.id); }
+          if (confirmed.has(row.id)) {
+            doc.confirmed++;
+            if (!local) { missing.push(row.id); doc.missing++; }
+          }
           else if (local && !imports?.value.includes(row.tripId)) doc.pending++;
         }
-        for (const cover of covers) if (confirmed.has(cover.id) && !await t.has('blobs', cover.id)) missing.push(cover.id);
+        for (const cover of covers) if (confirmed.has(cover.id) && !await t.has('blobs', cover.id)) {
+          missing.push(cover.id);
+          const doc = inTrip.get(cover.tripId);
+          if (doc) doc.missing++;
+        }
         const documents = [...inTrip.values()];
         for (const doc of documents) {
           const link = binding && await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
           if (link?.confirmed) doc.folder = link.remoteId;
         }
-        const guestIds = new Set(states.filter(row => row.id.startsWith('guest/')).map(row => row.value.trip));
-        const waiting = states.filter(row => row.id.startsWith('waiting/') && !guestIds.has(row.id.slice(8))).reduce((sum, row) => sum + row.value, 0);
-        return { binding, queue, conflicts, missing, trips, documents, imports: imports?.value ?? [], waiting };
+        const assignments = Object.fromEntries(states.filter(row => row.id.startsWith('drive-trip/')).map(row => [row.id.slice(11), row.value]));
+        const waiting = states.filter(row => row.id.startsWith('waiting/') && assignments[row.id.slice(8)] === binding?.account.id)
+          .reduce((sum, row) => sum + row.value, 0);
+        return { binding, queue, conflicts, missing, trips, documents, assignments, imports: imports?.value ?? [], waiting };
       });
     },
     async acceptImports() {
       await write(async t => {
         const binding = await state(t);
         requireValue(binding, 'Collega prima l’archivio a Google Drive.');
-        for (const id of (await t.get('syncState', 'imports'))?.value ?? []) await stageTrip(t, binding, id);
+        for (const id of (await t.get('syncState', 'imports'))?.value ?? []) {
+          requireValue(!await guestState(t, id) && (!await ownerOf(t, id) || await ownerOf(t, id) === binding.account.id), 'Il viaggio appartiene a un altro archivio.');
+          await assign(t, id, binding.account.id);
+          await stageTrip(t, binding, id);
+        }
         await t.remove('syncState', 'imports');
       });
       changed();
@@ -299,15 +360,25 @@ export function createSyncStorage(transact, stores, changed) {
     lastTripName: id => read(['syncLog'], async t => projectTrip(await history(t, id)).states.get(rowKey('trips', id))?.original?.name),
     operation: id => read(['syncLog'], t => t.get('syncLog', id)),
     queued: trip => read(['syncQueue', 'syncState'], async t => {
-      const guests = new Set((await guestRows(t)).map(row => row.value.trip));
-      const rows = trip ? await t.by('syncQueue', 'tripId', trip) : (await t.all('syncQueue')).filter(row => !guests.has(row.tripId));
+      if (trip) return (await t.by('syncQueue', 'tripId', trip)).sort((a, b) => a.sequence - b.sequence);
+      const account = (await state(t))?.account.id;
+      const rows = [];
+      if (account) for (const row of await t.all('syncQueue')) if (await ownerOf(t, row.tripId) === account) rows.push(row);
       return rows.sort((a, b) => a.sequence - b.sequence);
     }),
     link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
     saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
-    async receive(op, queueAck = false) {
+    async receive(op, queueAck = false, account) {
       validateOperation(op, { remote: true });
       const applied = await write(async t => {
+        if (account) {
+          requireValue(!await guestState(t, op.tripId), 'Il viaggio è associato a un invito Drive.');
+          const current = await ownerOf(t, op.tripId);
+          if (current && current !== account || !current && await t.get('trips', op.tripId)) {
+            throw new Error('Un viaggio con lo stesso identificativo appartiene a un altro archivio locale.');
+          }
+          if (!current) await assign(t, op.tripId, account);
+        }
         const old = await t.get('syncLog', op.id);
         if (old && !queueAck) return false;
         if (queueAck) {
@@ -357,7 +428,8 @@ export function createSyncStorage(transact, stores, changed) {
     async resolve(conflict, variant) {
       await write(async t => {
         const guest = await guestState(t, conflict.tripId);
-        const binding = guest?.value ?? await state(t);
+        const account = await ownerOf(t, conflict.tripId);
+        const binding = guest?.value ?? (account && await savedAccount(t, account));
         requireValue(binding && equal(await t.get('syncConflicts', conflict.id), conflict), 'Il conflitto è cambiato. Aprilo di nuovo.');
         const [store, id] = conflict.key.split('/');
         const projected = projectTrip(await history(t, conflict.tripId));

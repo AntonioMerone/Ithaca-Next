@@ -1,4 +1,28 @@
-# Report di consegna Ithaca Next 2.2.0
+# Report di consegna Ithaca Next 3.0.0
+
+## Google Drive diretto e migrazione
+
+La PWA usa Google Identity Services e l’API Drive con il client OAuth web esistente e lo scope `drive.file`. L’associazione dell’account e gli identificativi delle risorse sono persistenti. Il token Google rimane in memoria. Scollegare o cambiare account conserva viaggi, originali locali e code distinte. L’aggiornamento dalla 2.2.0 conserva anche i dati e le modifiche locali dei viaggi invitati, che tornano sincronizzabili quando l’utente accetta il nuovo link Drive dello stesso viaggio. La configurazione e il pacchetto della 3.0.0 sono statici e il codice del vecchio gateway resta nella cronologia Git.
+
+Gli upload resumable passano direttamente a Google, in blocchi da 1 MiB. Il client interpreta la risposta intermedia HTTP 200 con override 308 e usa l’intervallo confermato da Drive. Conferma dimensione e SHA-256 prima di registrare l’originale come trasferito. I viaggi invitati leggono il solo `_sync` della cartella selezionata e gli allegati sotto il relativo `Documenti`. I permessi Editor e la revoca sono gestiti da Google Drive. Ithaca supporta le resource key e può usare Google Picker con una chiave browser limitata e configurata. [Upload resumable](https://developers.google.com/workspace/drive/api/guides/manage-uploads) · [Resource key](https://developers.google.com/workspace/drive/api/guides/resource-keys)
+
+## Collaudo reale
+
+Il pulsante della PWA ha aperto il popup OAuth Google in Edge. Per il collaudo dei file è stato riutilizzato un token Google ottenuto tramite l’autorizzazione già disponibile. Nel profilo temporaneo sono state verificate la radice ITHACA esistente, una nuova cartella viaggio sintetica con `Documenti` e `_sync`, il caricamento diretto di TXT, PDF e di un file senza estensione trasferito in più blocchi, con confronto SHA-256. Gli originali scaricati si sono aperti nel visualizzatore. Google ha confermato la creazione e la rimozione del permesso Editor tramite link sulla sola cartella sintetica, poi spostata nel cestino.
+
+Il consenso interattivo e lo scambio effettivo con un secondo account Google restano da collaudare. Google non ha restituito una resource key per la cartella sintetica reale. La trasmissione della chiave, la lettura e scrittura tra due identità, l’isolamento e la revoca sono verificati nelle prove con Drive simulato. Se il secondo account vede la cartella in Drive ma l’API nega i contenuti, bisogna autorizzare i file necessari con Picker o con l’integrazione **Apri con Ithaca**. Lo scope resta `drive.file`. [Configurazione e collaudo a due account](ITHACA_GOOGLE_DRIVE_SETUP.md)
+
+## Regressioni e pacchetto
+
+Sono passate 17 prove di dominio e 27 verifiche Edge con dati sintetici, contando la ripetizione mirata dei due casi aggiornati per il flusso Google e i link Drive. Le prove hanno verificato cambi account, recupero degli allegati locali, inviti multipli, ripresa offline, antecedenti del registro, backup e aggiornamenti dalla 1.0.2 alla 2.2.0. La migrazione dalla 2.2.0 ha conservato anche il viaggio invitato e la coda pendente, rimuovendo il vecchio codice di invito dal profilo di prova.
+
+`npm.cmd run release:static` ha generato 255 file e 239 risorse in precache. Il pacchetto ha superato la verifica HTTPS locale su `/Ithaca-Next/`, l’avvio offline e il controllo di `.nojekyll`. I valori riservati verificati sono assenti dall’artefatto. `.env` e `worker/.dev.vars` restano esclusi da Git.
+
+## Pubblicazione e dismissione
+
+L’artefatto per GitHub Pages è in `dist/ithaca-next/`. Worker, D1 e archivio Drive della 2.2.0 restano disponibili. La dismissione va eseguita dopo il collaudo con il secondo account, la sostituzione degli inviti e la riconciliazione delle code sui dispositivi interessati. [Pubblicazione](README.md#pubblicazione-statica-https) · [Dismissione](ITHACA_GOOGLE_DRIVE_SETUP.md#dismissione-dellinfrastruttura-22)
+
+## Cronologia della versione 2.2.0
 
 ## Sincronizzazione e causa del blocco
 

@@ -1,4 +1,4 @@
-# Ithaca Next 2.2.0 — Viaggi condivisi e documenti
+# Ithaca Next 3.0.0 — Google Drive diretto
 
 Ithaca Next organizza viaggi, informazioni, itinerari, spese e documenti in una PWA personale. L’archivio risiede in IndexedDB sul dispositivo. L’app usa HTML, CSS e JavaScript con moduli ES e funziona offline dopo la prima preparazione della cache.
 
@@ -8,15 +8,15 @@ L’interfaccia locale si apre appena IndexedDB è pronto. Drive prosegue separa
 
 ## Condividere un viaggio
 
-Da un dispositivo associato all’archivio ufficiale, apri il Riepilogo del viaggio e scegli **Condividi viaggio**. Genera il link, copialo o usa la condivisione nativa. Chi apre il link può accettare il viaggio e modificarlo senza un account Google o il codice amministrativo. Il viaggio rimane nella homepage accanto a quelli locali e agli altri viaggi condivisi. L’accettazione attiva la sincronizzazione del viaggio invitato anche se il proprio archivio è impostato su **Solo memoria locale**.
+Dal Riepilogo di un viaggio sincronizzato, il proprietario sceglie **Condividi viaggio**, attiva il permesso Editor sulla cartella del viaggio e copia il link Ithaca. Chi lo riceve accede con il proprio account Google e accetta l’invito. I viaggi ricevuti convivono nella homepage con quelli propri e locali. Gli inviti della 2.2 richiedono un nuovo link.
 
-Il link consente l’accesso anche a chi lo riceve per inoltro. **Revoca accessi** invalida il link e interrompe la sincronizzazione remota degli invitati. **Genera nuovo link** sostituisce quello precedente. Le copie già scaricate restano sui dispositivi. Solo i dispositivi associati come proprietari possono gestire il link ed eliminare il viaggio.
+Il link può essere inoltrato. **Revoca accessi** rimuove il permesso tramite link. Eventuali permessi nominativi e copie già scaricate restano disponibili. Google Drive applica le proprie regole sul link e i criteri dell’organizzazione. [Permessi Drive](ITHACA_GOOGLE_DRIVE_SETUP.md#condivisione-tra-account)
 
 ## Google Drive e sincronizzazione
 
-L’archivio ufficiale è la modalità predefinita. Dopo l’attivazione del Worker da parte dell’amministratore, inserisci una volta il codice Ithaca in **Impostazioni → Google Drive e sincronizzazione**. I dispositivi accedono alla stessa cartella ITHACA e il Worker rinnova automaticamente l’accesso Google. Ogni viaggio ha `Documenti` per gli originali e `_sync` per il registro. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
+Scegli **Collega Google Drive** per usare Google Identity Services oppure **Continua in locale** per lavorare sul dispositivo. Quando il token scade, usa **Ricollega Google Drive**. Ogni account può associare una radice ITHACA tramite il suo ID stabile. Ogni viaggio ha `Documenti` per gli originali e `_sync` per il registro. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
 
-In **Impostazioni avanzate** puoi scegliere Google Drive personale con OAuth oppure **Solo memoria locale**. Un dispositivo già associato conserva i dati e la coda del proprio archivio, anche quando sospendi la sincronizzazione. Per collegare una cartella o un account diverso usa un profilo browser separato. L’applicazione evita così di inviare dati a un altro archivio.
+In **Impostazioni → Google Drive e sincronizzazione** trovi **Scollega Google Drive** e **Cambia account**. Ithaca conserva i dati e le code nell’archivio di origine. Quando torni all’account precedente, riutilizza la stessa associazione.
 
 Le modifiche vengono registrate insieme al salvataggio locale e inviate quando Ithaca è aperta, online e autorizzata. Le modifiche indipendenti si integrano. Se due dispositivi modificano lo stesso campo, dal pannello Drive puoi confrontare le versioni. Le eliminazioni esplicite si propagano agli altri dispositivi. Per un allegato già sincronizzato puoi rimuovere soltanto la copia sul dispositivo dal menu del visualizzatore.
 
@@ -50,7 +50,6 @@ Il database `ithaca-next`, le preferenze `ithaca-next:*`, il manifest e le cache
 | `src/app.js`, `src/application.js`, `src/router.js`, `src/ui.js` | Avvio e diagnostica, interfaccia locale, navigazione hash e componenti |
 | `src/db.js`, `src/model.js` | Schema, migrazioni, transazioni e vincoli |
 | `src/sync/` | OAuth, API Drive, coda transazionale, riconciliazione e trasferimenti |
-| `worker/` | Gateway Cloudflare per l’archivio ufficiale e autorizzazione amministrativa locale |
 | `src/dates.js`, `src/money.js`, `src/projections.js` | Date civili, fusi espliciti, valute e viste derivate |
 | `src/views/` | Schermate e azioni dell’applicazione |
 | `src/files.js`, `src/backup.js`, `src/zip-index.js`, `src/legacy.js` | Allegati, convalida ZIP e adattatore JSON storico |
@@ -85,7 +84,7 @@ npm.cmd ci
 npm.cmd run test:browser
 ```
 
-Il collaudo browser usa Edge e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e simulano Google alle spalle del Worker. Le prove partono dalle versioni 1.0.2, 2.0.1, 2.0.2 e 2.1.0 dalla cronologia Git e passano alla 2.2.0 sullo stesso indirizzo. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build in HTTPS su `/Ithaca-Next/`. [Esiti simulati e reali](ITHACA_NEXT_REPORT.md)
+Il collaudo browser usa Edge, profili temporanei e dati sintetici. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. Le prove simulano l’API Google diretta e aggiornano le versioni da 1.0.2 a 2.2.0 dalla cronologia Git, mantenendo lo stesso indirizzo. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build in HTTPS su `/Ithaca-Next/`. [Esiti simulati e reali](ITHACA_NEXT_REPORT.md)
 
 ## Commit e push
 
@@ -98,7 +97,7 @@ Invoke-IthacaGit status --short --branch
 Invoke-IthacaGit add -- .gitignore .env.example .nojekyll README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html assets/app.css sw.js sw-assets.js package.json package-lock.json src tests worker
 Invoke-IthacaGit diff --cached --name-status
 Invoke-IthacaGit diff --cached --check
-Invoke-IthacaGit commit -m "Release Ithaca Next 2.2.0"
+Invoke-IthacaGit commit -m "Release Ithaca Next 3.0.0"
 Invoke-IthacaGit remote get-url origin
 Invoke-IthacaGit push origin Main
 ```
@@ -107,7 +106,7 @@ Il ramo locale `Main` segue `origin/Main`. Il push usa il remoto e l’upstream 
 
 ## Pubblicazione statica HTTPS
 
-1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le risorse pubbliche, le licenze e `.nojekyll` in `dist/ithaca-next/`. Worker, credenziali, backup, `node_modules`, test e screenshot restano fuori dall’artefatto. La configurazione pubblica della 2.2.0 punta al Worker esistente. [Gestione del Worker](ITHACA_GOOGLE_DRIVE_SETUP.md#attivazione-dellarchivio-ufficiale)
+1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le risorse pubbliche, le licenze e `.nojekyll` in `dist/ithaca-next/`. Credenziali, backup, `node_modules`, test e screenshot restano fuori dall’artefatto. [Configurazione Google e migrazione](ITHACA_GOOGLE_DRIVE_SETUP.md)
 2. In **Settings → Pages**, mantieni la sorgente già configurata e il percorso pubblico `/Ithaca-Next/`. Se usi **Deploy from a branch** con `Main` e `/(root)`, verifica che `.nojekyll` sia incluso nel commit alla radice. Il push attiva la pubblicazione. Se pubblichi l’artefatto `dist/ithaca-next/`, includi anche lì `.nojekyll`. [Sorgenti GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 3. Attendi il completamento del deploy. Verifica che i due moduli SHA-256 rispondano con HTTP 200 e un tipo MIME JavaScript. Riapri [Ithaca Next](https://antoniomerone.github.io/Ithaca-Next/), accetta l’aggiornamento quando compare e controlla **Impostazioni**, i viaggi esistenti e la riapertura offline.
 

@@ -12,20 +12,39 @@ const marked = (file, values) => !file.trashed && Object.entries(values).every((
 const json = value => new Blob([JSON.stringify(value)], { type: 'application/json' });
 const driveMime = value => baseMime(value).startsWith('application/vnd.google-apps.') ? binaryMime : baseMime(value);
 
-export const discover = drive => drive.list(query(tags('archive')) + ' and mimeType=' + quote(folderMime));
+export async function discover(drive) {
+  const folders = ' and mimeType=' + quote(folderMime);
+  const [markedRoots, namedRoots] = await Promise.all([
+    drive.list(query(tags('archive')) + folders), drive.list('name=' + quote(config.rootName) + folders)
+  ]);
+  const roots = [...markedRoots, ...namedRoots.filter(file => !file.appProperties?.ithaca)];
+  return [...new Map(roots.filter(file => file.ownedByMe !== false).map(file => [file.id, file])).values()];
+}
 
 export async function verifyRoot(drive, id) {
   requireValue(validDriveId(id), 'Inserisci un identificativo di cartella Drive valido.');
   const folder = await drive.get(id);
-  requireValue(folder.mimeType === folderMime && !folder.trashed &&
+  requireValue(folder.mimeType === folderMime && !folder.trashed && folder.ownedByMe !== false &&
     (marked(folder, tags('archive')) || !folder.appProperties?.ithaca && folder.name === config.rootName),
   'La cartella scelta non è un archivio ITHACA compatibile.');
   return folder;
 }
 
-export function createArchive(drive, storage, root, account) {
+export async function verifySharedFolder(drive, id) {
+  const folder = await drive.get(id);
+  const props = folder.appProperties;
+  requireValue(folder.mimeType === folderMime && !folder.trashed && props?.ithaca === marker && props.kind === 'trip' &&
+    validDriveId(props.trip) && validDriveId(props.archive) && folder.id !== props.archive &&
+    (!folder.parents?.length || folder.parents.includes(props.archive)), 'La cartella non corrisponde a un viaggio Ithaca condiviso.');
+  requireValue(folder.capabilities?.canEdit && folder.capabilities?.canAddChildren,
+    'Serve il permesso Editor sulla cartella del viaggio dal tuo account Google.');
+  return folder;
+}
+
+export function createArchive(drive, storage, root, account, sharedFolder) {
   const scope = root ? { archive: root } : {};
   const cachedFolders = new Map();
+  if (sharedFolder) cachedFolders.set(sharedFolder.appProperties.trip, sharedFolder);
   const fileTag = (kind, trip, extra = {}) => tags(kind, { ...scope, trip, ...extra });
   const cacheKey = key => account + '/' + (root ?? 'root') + '/' + key;
   async function plannedId(key) {
@@ -49,6 +68,7 @@ export function createArchive(drive, storage, root, account) {
         requireValue(marked(remote, appProperties) && remote.mimeType === folderMime && (!parent || remote.parents?.includes(parent)),
           'Una cartella Drive associata è stata spostata o non è accessibile. Controlla il cestino e i permessi.');
       }
+      requireValue(!sharedFolder || remote, 'La cartella ' + name + ' non è accessibile. Aprila in Drive e autorizzala con Google Picker, se disponibile.');
       if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
       await storage.saveLink(cacheKey(key), remote.id, true);
     }
@@ -57,6 +77,7 @@ export function createArchive(drive, storage, root, account) {
     return remote.id;
   }
   async function structures(op, rename) {
+    requireValue(!sharedFolder || op.tripId === sharedFolder.appProperties.trip, 'Il registro non appartiene al viaggio condiviso.');
     const trip = await storage.trip(op.tripId);
     const tripEvent = op.events.find(event => event.store === 'trips');
     const name = trip?.name ?? tripEvent?.after?.name ?? tripEvent?.before?.name ?? await storage.lastTripName(op.tripId);
@@ -89,9 +110,16 @@ export function createArchive(drive, storage, root, account) {
 
   return {
     createRoot: () => folder(config.rootName, tags('archive'), 'archive'),
+    async sharedFolders() {
+      const trip = sharedFolder.appProperties.trip;
+      const documents = await folder('Documenti', fileTag('documents', trip), trip + '/documents', sharedFolder.id, false);
+      const operations = await folder('_sync', fileTag('operations', trip), trip + '/operations', sharedFolder.id, false);
+      return { documents, operations };
+    },
     provision: op => structures(op, false),
     async reconcileFolders({ migrateAgain = false } = {}) {
-      const trips = await drive.list(query(tags('trip', scope)) + ' and ' + inFolder(root) + ' and mimeType=' + quote(folderMime));
+      const trips = await drive.list(query(tags('trip', scope)) + ' and ' + inFolder(root) + ' and mimeType=' + quote(folderMime),
+        { includePermissions: true });
       const documents = await drive.list(query(tags('documents', scope)) + ' and mimeType=' + quote(folderMime));
       const byTrip = new Map();
       for (const trip of trips) {
@@ -115,10 +143,21 @@ export function createArchive(drive, storage, root, account) {
         }
         await storage.saveLink(layout, target, true);
       }
+      return trips;
     },
-    listOperations: trip => drive.list(query(tags('operation', { ...scope, ...(trip ? { trip } : {}) }))),
+    async listOperations() {
+      if (!sharedFolder) return drive.list(query(tags('operation', scope)));
+      const { operations } = await this.sharedFolders();
+      return drive.list(query(fileTag('operation', sharedFolder.appProperties.trip)) + ' and ' + inFolder(operations));
+    },
     isOperation: file => marked(file, tags('operation', scope)),
     async readOperation(file) {
+      drive.remember?.(file);
+      if (sharedFolder) {
+        const { operations } = await this.sharedFolders();
+        requireValue(file.parents?.includes(operations) && file.appProperties?.trip === sharedFolder.appProperties.trip,
+          'Il registro non appartiene al viaggio condiviso.');
+      }
       requireValue(marked(file, tags('operation', scope)) && file.mimeType === 'application/json' &&
         Number(file.size) > 0 && Number(file.size) <= config.maxOperationBytes, 'Registro Drive con metadati o dimensione non validi.');
       const body = await drive.download(file.id, config.maxOperationBytes);
@@ -143,7 +182,7 @@ export function createArchive(drive, storage, root, account) {
             if (descriptor?.sha !== sha) {
               const parent = folders.documents;
               const appProperties = fileTag('asset', op.tripId, { logical: row.id, sha });
-              const existing = await drive.list(query(appProperties));
+              const existing = await drive.list(query(appProperties) + (sharedFolder ? ' and ' + inFolder(parent) : ''));
               requireValue(existing.length <= 1, 'Sono presenti più copie Drive dello stesso allegato.');
               const name = row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1];
               progress(row, 0, row.size);
@@ -168,7 +207,13 @@ export function createArchive(drive, storage, root, account) {
       return uploaded;
     },
     async fetchAsset(asset) {
-      const file = await drive.get(asset.remoteId);
+      let file;
+      if (sharedFolder) {
+        const { documents } = await this.sharedFolders();
+        const candidates = await drive.list(query(fileTag('asset', asset.tripId, { logical: asset.id, sha: asset.sha })) + ' and ' + inFolder(documents));
+        file = candidates.find(entry => entry.id === asset.remoteId);
+        requireValue(file, 'L’originale non è accessibile nella cartella Documenti del viaggio condiviso.');
+      } else file = await drive.get(asset.remoteId);
       requireValue(marked(file, fileTag('asset', asset.tripId, { logical: asset.id, sha: asset.sha })) &&
         file.mimeType === driveMime(asset.mime) && file.size != null && Number(file.size) === asset.size, 'I metadati dell’allegato Drive non corrispondono.');
       const bytes = await drive.download(file.id, asset.size);

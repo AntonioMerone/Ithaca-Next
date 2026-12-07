@@ -7,7 +7,11 @@ export function withQuery(path, values) {
 }
 
 export function readRoute(hash) {
-  if (hash.startsWith('#invite=')) hash = '#/invite?token=' + encodeURIComponent(hash.slice(8));
+  if (hash.startsWith('#invite=') || hash.startsWith('#/invite?token=')) hash = '#/invite?legacy=1';
+  if (hash.startsWith('#share=')) {
+    const invite = new URLSearchParams(hash.slice(1));
+    hash = '#' + withQuery('/invite', { folder: invite.get('share'), key: invite.get('key') });
+  }
   const raw = hash.startsWith('#/') ? hash.slice(1) : '/';
   const [path, ...query] = raw.split('?');
   let parts;
@@ -18,9 +22,22 @@ export function readRoute(hash) {
 
 export function createRouter({ render, permit }) {
   const scroll = new Map();
-  let current = readRoute(location.hash);
+  const opened = new URL(location.href);
+  let initial = location.hash;
+  if (!initial && opened.searchParams.has('state')) {
+    try {
+      const state = JSON.parse(opened.searchParams.get('state'));
+      const id = state.ids?.[0];
+      if (state.action === 'open' && typeof id === 'string') {
+        initial = '#' + withQuery('/invite', { folder: id, key: state.resourceKeys?.[id] });
+      }
+    } catch { /* An invalid Drive launch state leaves the homepage available. */ }
+    opened.searchParams.delete('state');
+  }
+  let current = readRoute(initial);
   let state = history.state?.ithacaRoute ? history.state : { ithacaRoute: newId(), position: 0 };
-  history.replaceState(state, '', '#' + current.raw);
+  opened.hash = current.raw;
+  history.replaceState(state, '', opened);
   history.scrollRestoration = 'manual';
   let restore = false;
   let started = false;

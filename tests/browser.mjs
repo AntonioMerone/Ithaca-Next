@@ -11,7 +11,6 @@ import { chromium } from 'playwright-core';
 import { serve } from './server.mjs';
 import { demo, samplePdf, samplePng } from './fixtures.mjs';
 import { simulatedDrive } from './drive-fixture.mjs';
-import { pairingCode, root as officialRoot, simulatedOfficialDrive, workerUrl } from './official-fixture.mjs';
 import { addDays, today } from '../src/dates.js';
 import { formatMoney } from '../src/money.js';
 import { record, tripPalette } from '../src/model.js';
@@ -1123,7 +1122,7 @@ test('Edge · Drive simulato, due archivi indipendenti, offline, conflitti, orig
     await A.getByRole('alert').getByText(/scaduta o è stata revocata/).waitFor(waitOptions);
     drive.revoke(false);
     await identify(A, 'Ricollega Google Drive', 'other');
-    await A.getByRole('alert').getByText(/associato a un altro account/).waitFor(waitOptions);
+    await A.getByRole('alert').getByText(/Per usare un account Google diverso/).waitFor(waitOptions);
     await identify(A, 'Ricollega Google Drive');
     await synchronize(A);
     await A.evaluate(path => { location.hash = path; }, tripPath);
@@ -1286,140 +1285,63 @@ test('Edge · Archiviazione universale su due dispositivi, cartelle immediate e 
   } finally { await Promise.all([first.context.close(), second.context.close()]); }
 });
 
-test('Edge · Archivio ufficiale su due dispositivi, ripartenza senza login Google e coda offline', { timeout: 90_000 }, async () => {
-  const project = new URL('../', import.meta.url);
-  const release = await serve({ readAsset: async path => {
-    const data = await readFile(new URL(path, project));
-    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace(/officialEndpoint: '[^']*'/, "officialEndpoint: '" + workerUrl + "'")) : data;
-  } });
-  const gateway = simulatedOfficialDrive(new URL(release.url).origin);
-  const first = await setup(390);
-  const second = await setup(430);
-  const personalProfile = await setup(390);
-  const [A, B] = [first.page, second.page];
-  let googleRequests = 0;
-  const settings = async page => {
-    await page.evaluate(() => { location.hash = '/settings/drive'; });
-    await heading(page, 'Google Drive Ithaca — Archivio ufficiale');
+test('Edge · Cambio account Drive con archivi, allegati e coda separati', { timeout: 95_000 }, async () => {
+  const { context, page, errors } = await setup(420);
+  const drive = simulatedDrive({ scoped: true, overrideResume: true });
+  for (const [id, owner] of [['root-first', 'viaggi'], ['root-second', 'altro']]) {
+    drive.seed({ id, name: 'ITHACA', mimeType: 'application/vnd.google-apps.folder',
+      appProperties: { ithaca: 'ithaca-next-1', kind: 'archive' } }, undefined, owner);
+  }
+  const route = path => page.evaluate(path => { location.hash = path; }, path);
+  const change = async actor => {
+    await page.evaluate(value => { window.syntheticAuth = value; }, actor);
+    await button(page, 'Cambia account').click();
   };
-  const authorize = async (page, code = pairingCode) => {
-    await page.getByLabel('Codice Ithaca', { exact: true }).fill(code);
-    await button(page, 'Autorizza e collega').click();
-  };
-  const waitSync = async page => {
-    await button(page, 'Sincronizza adesso').waitFor(waitOptions);
-    await byText(page, 'Informazioni sincronizzate').waitFor(waitOptions);
-  };
-  const pending = page => page.evaluate(async () => {
-    const { openDatabase, createRepository } = await import('./src/db.js');
-    const db = await openDatabase();
-    try { return (await createRepository(db).sync.queued()).length; }
-    finally { db.close(); }
-  });
   try {
-    for (const { context } of [first, second, personalProfile]) {
-      await gateway.install(context);
-      await context.route('https://accounts.google.com/**', route => { googleRequests++; return route.abort(); });
-    }
-    await A.goto(release.url);
-    await heading(A, 'I miei viaggi');
-    const trip = await addTrip(A, 'Cina');
-    await settings(A);
-    assert.equal(await button(A, 'Collega Google Drive').count(), 0);
-    await authorize(A, 'a'.repeat(43));
-    await byText(A, 'Codice Ithaca non valido.').waitFor(waitOptions);
-    await authorize(A);
-    await waitSync(A);
-    const tripFolder = gateway.drive.files().find(file => file.appProperties.kind === 'trip');
-    assert.equal(tripFolder.name, 'Cina');
-    assert.deepEqual(tripFolder.parents, [officialRoot]);
-    assert.deepEqual(gateway.drive.files().filter(file => file.parents?.includes(tripFolder.id)).map(file => file.name).sort(), ['Documenti', '_sync']);
-    gateway.drive.revokeOnce();
-    await button(A, 'Sincronizza adesso').click();
-    await A.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
-    assert.equal(gateway.drive.tokens(), 2);
-
-    await A.evaluate(path => { location.hash = path; }, trip + '/documents');
-    await heading(A, 'Documenti');
-    await button(A, 'Aggiungi documenti').click();
-    const original = Buffer.alloc(3 * 1024 * 1024 + 17, 91);
-    await A.locator('input[type=file]').setInputFiles({ name: 'Originale.ignoto', mimeType: 'application/x-ithaca', buffer: original });
-    gateway.drive.loseResponse('asset');
-    await button(A, 'Salva file').click();
-    await byText(A, 'Originale.ignoto').waitFor(waitOptions);
-    await A.getByText(/confermato su Drive/).waitFor(waitOptions);
-
-    await B.goto(release.url);
-    await heading(B, 'I miei viaggi');
-    await settings(B);
-    await authorize(B);
-    await waitSync(B);
-    const state = await repositoryState(B, true);
-    assert.equal(state.trips[0].name, 'Cina');
-    assert.equal(Buffer.from(state.blobs[0].sha).toString('hex'), digest(original));
-
-    await B.waitForFunction(() => navigator.serviceWorker.controller, null, { timeout: 15_000 });
-    await second.context.setOffline(true);
-    await B.evaluate(async () => {
-      const { openDatabase, createRepository } = await import('./src/db.js');
-      const { record } = await import('./src/model.js');
-      const db = await openDatabase();
-      const repo = createRepository(db);
-      try {
-        const [trip] = (await repo.snapshot()).trips;
-        await repo.saveNote(record({ tripId: trip.id, text: 'Nota dal secondo dispositivo' }), true);
-      } finally { db.close(); }
-    });
-    assert.equal(await pending(B), 1);
-    await B.reload();
-    await heading(B, 'Google Drive Ithaca — Archivio ufficiale');
-    assert.equal(await pending(B), 1);
-    await second.context.setOffline(false);
-    await waitSync(B);
-    assert.equal(await pending(B), 0);
-    assert.equal(await B.getByLabel('Codice Ithaca').count(), 0);
-    await settings(A);
-    await button(A, 'Sincronizza adesso').click();
-    await A.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
-    assert.equal((await repositoryState(A)).notes[0].text, 'Nota dal secondo dispositivo');
-    await selectStorageMode(B, 'local');
-    await B.locator('p[role=status]').filter({ hasText: 'Solo memoria locale' }).waitFor(waitOptions);
-    assert.equal(await button(B, 'Sincronizza adesso').count(), 0);
-    await selectStorageMode(B, 'official');
-    await waitSync(B);
-    assert.equal(googleRequests, 0);
-    assert.equal(gateway.drive.files().filter(file => file.appProperties.kind === 'asset').length, 1);
-    const C = personalProfile.page;
-    await C.goto(release.url);
-    await heading(C, 'I miei viaggi');
-    await addTrip(C, 'Viaggio di un altro archivio');
-    await C.evaluate(async () => {
-      const { openDatabase, createRepository } = await import('./src/db.js');
-      const db = await openDatabase();
-      try { await createRepository(db).sync.bind({ root: 'synthetic-personal-root', account: { id: 'other', email: 'other@example.invalid' } }); }
-      finally { db.close(); }
-    });
-    const oldQueue = await pending(C);
-    await settings(C);
-    await authorize(C);
-    await C.getByRole('alert').getByText(/già associato a un altro Drive/).waitFor(waitOptions);
-    assert.ok(oldQueue > 0);
-    assert.equal(await pending(C), oldQueue);
-    assert.equal((await repositoryState(C)).trips[0].name, 'Viaggio di un altro archivio');
-    assert.equal(gateway.drive.files().filter(file => file.appProperties.kind === 'trip').length, 1);
-    assert.deepEqual(first.errors, []);
-    assert.deepEqual(second.errors, []);
-    assert.deepEqual(personalProfile.errors, []);
-  } finally { await Promise.all([first.context.close(), second.context.close(), personalProfile.context.close()]); await release.close(); }
+    await drive.install(context);
+    await page.goto(server.url);
+    await heading(page, 'I miei viaggi');
+    const firstTrip = await addTrip(page, 'Viaggio account uno');
+    await route('/settings/drive');
+    await button(page, 'Collega Google Drive').click();
+    await button(page, 'Collega archivio').click();
+    await byText(page, 'Informazioni sincronizzate').waitFor();
+    await page.getByLabel('Sincronizzazione automatica').uncheck();
+    await route(firstTrip + '/documents');
+    await button(page, 'Aggiungi documenti').click();
+    const original = Buffer.alloc(2 * 1024 * 1024 + 19, 52);
+    await page.locator('input[type=file]').setInputFiles({ name: 'Originale locale.bin', mimeType: 'application/octet-stream', buffer: original });
+    await button(page, 'Salva file').click();
+    await byText(page, 'Originale locale.bin').waitFor();
+    assert.equal(drive.files().some(file => file.name === 'Originale locale.bin'), false);
+    await route('/settings/drive');
+    await change('other');
+    await button(page, 'Collega archivio').click();
+    await byText(page, 'Informazioni sincronizzate').waitFor();
+    assert.equal(drive.files().some(file => file.name === 'Originale locale.bin'), false);
+    await route('/');
+    await link(page, 'Apri Viaggio account uno').waitFor();
+    await addTrip(page, 'Viaggio account due');
+    await route('/settings/drive');
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
+    await button(page, 'Sincronizza adesso').click();
+    await byText(page, 'Informazioni sincronizzate').waitFor();
+    assert.deepEqual(drive.files().find(file => file.name === 'Viaggio account due').parents, ['root-second']);
+    await change('primary');
+    await button(page, 'Sincronizza adesso').click();
+    await byText(page, 'Informazioni sincronizzate').waitFor();
+    const published = drive.files().find(file => file.name === 'Originale locale.bin');
+    assert.equal(published.appProperties.archive, 'root-first');
+    assert.equal(published.sha256Checksum, digest(original));
+    assert.equal(drive.files().filter(file => file.name === 'Originale locale.bin').length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });
 
 test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime documenti', { timeout: 150_000 }, async () => {
-  const project = new URL('../', import.meta.url);
-  const release = await serve({ readAsset: async path => {
-    const data = await readFile(new URL(path, project));
-    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace(/officialEndpoint: '[^']*'/, "officialEndpoint: '" + workerUrl + "'")) : data;
-  } });
-  const gateway = simulatedOfficialDrive(new URL(release.url).origin);
+  const drive = simulatedDrive({ scoped: true, overrideResume: true });
+  drive.seed({ id: 'existing-ithaca', name: 'ITHACA', mimeType: 'application/vnd.google-apps.folder',
+    appProperties: { ithaca: 'ithaca-next-1', kind: 'archive' } });
   const owner = await setup(900);
   const guest = await setup(390);
   const [A, B] = [owner.page, guest.page];
@@ -1434,14 +1356,20 @@ test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime document
     await openRoute(A, path);
     await button(A, 'Condividi viaggio').click();
     const box = A.getByRole('dialog', { name: 'Condividi viaggio' });
+    await box.getByRole('link', { name: 'Gestisci permessi in Google Drive' }).waitFor();
+    assert.match(new URL(await box.getByLabel('Link di invito').inputValue()).hash, /^#share=/);
     await button(box, 'Genera link').click();
+    await button(A.getByRole('dialog', { name: 'Consentire la modifica tramite link?' }), 'Consenti modifica').click();
+    await button(box, 'Revoca accessi').waitFor();
     const url = await box.getByLabel('Link di invito').inputValue();
     await button(box, 'Chiudi').click();
     return url;
   };
   const join = async (url, name) => {
     await B.goto(url);
+    await B.reload();
     await heading(B, 'Invito a un viaggio');
+    await button(B, 'Collega Google Drive').click();
     await button(B, 'Accetta viaggio').click();
     await heading(B, name).catch(async error => {
       const state = await B.evaluate(async () => {
@@ -1457,9 +1385,10 @@ test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime document
     });
   };
   try {
-    for (const { context } of [owner, guest]) await gateway.install(context);
-    await A.goto(release.url);
-    await B.goto(release.url);
+    for (const { context } of [owner, guest]) await drive.install(context);
+    await guest.context.addInitScript(() => { window.syntheticAuth = 'other'; });
+    await A.goto(server.url);
+    await B.goto(server.url);
     await heading(A, 'I miei viaggi');
     await heading(B, 'I miei viaggi');
     await addTrip(B, 'Viaggio su questo telefono');
@@ -1486,9 +1415,10 @@ test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime document
       { name: 'Conti.xlsx', mimeType: 'application/octet-stream', buffer: Buffer.from(xlsx) }]);
     await byText(A, 'Avviso.txt').waitFor();
     await openRoute(A, '/settings/drive');
-    await A.getByLabel('Codice Ithaca', { exact: true }).fill(pairingCode);
-    await button(A, 'Autorizza e collega').click();
+    await button(A, 'Collega Google Drive').click();
+    await button(A, 'Collega archivio').click();
     await byText(A, 'Informazioni sincronizzate').waitFor({ timeout: 25_000 });
+    assert.equal(drive.files().filter(file => file.appProperties?.kind === 'archive').length, 1);
     const first = await makeLink(shared);
     const second = await makeLink(another);
     await join(first, 'Viaggio condivisibile');
@@ -1498,6 +1428,11 @@ test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime document
     await link(B, 'Apri Viaggio condivisibile').waitFor();
     await link(B, 'Apri Secondo invito').waitFor();
     assert.equal(await link(B, 'Apri Archivio riservato').count(), 0);
+    const privateFolder = drive.files().find(file => file.name === 'Archivio riservato');
+    const denied = await B.evaluate(async id => (await fetch('https://www.googleapis.com/drive/v3/files/' + id, {
+      headers: { Authorization: 'Bearer synthetic-other' }
+    })).status, privateFolder.id);
+    assert.equal(denied, 404);
 
     const id = shared.split('/').at(-1);
     await openRoute(B, shared + '/documents');
@@ -1562,19 +1497,16 @@ test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime document
     await button(A.getByRole('dialog', { name: 'Condividi viaggio' }), 'Revoca accessi').click();
     await button(A.getByRole('dialog', { name: 'Revocare gli accessi?' }), 'Revoca accessi').click();
     await button(A, 'Genera link').waitFor();
-    await awake(B);
-    await B.waitForFunction(async id => {
-      const { openDatabase, createRepository } = await import('./src/db.js');
-      const db = await openDatabase();
-      try { return (await createRepository(db).sync.guests()).some(guest => guest.trip === id && guest.revoked); }
-      finally { db.close(); }
-    }, id);
     await B.goto(first);
+    await B.reload();
+    await button(B, 'Collega Google Drive').click();
     await button(B, 'Accetta viaggio').click();
-    await byText(B, 'Il link di accesso al viaggio è stato revocato.').waitFor();
+    await byText(B, 'La risorsa Drive è assente o non accessibile con questa autorizzazione.').waitFor();
+    await B.goto(server.url + '#invite=obsolete-code');
+    await B.getByText(/Chiedi al proprietario il nuovo link Google Drive/).waitFor();
     assert.deepEqual(owner.errors, []);
     assert.deepEqual(guest.errors, []);
-  } finally { await Promise.all([owner.context.close(), guest.context.close()]); await release.close(); }
+  } finally { await Promise.all([owner.context.close(), guest.context.close()]); }
 });
 
 test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services non disponibile', { timeout: 40_000 }, async () => {
@@ -1603,8 +1535,6 @@ test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services n
     await page.waitForFunction(() => navigator.serviceWorker.controller);
     await page.evaluate(() => { location.hash = '/settings/drive'; });
     await heading(page, 'Google Drive e sincronizzazione');
-    assert.equal(googleRequests, 0);
-    await selectStorageMode(page, 'personal');
     await page.getByRole('alert').getByText(/Google Identity Services non disponibile/).waitFor(waitOptions);
     assert.equal(googleRequests, 1);
     await page.evaluate(() => { location.hash = '/'; });
@@ -1643,7 +1573,7 @@ test('Edge · Diagnostica per un modulo assente e compatibilità della shell 2.0
   } finally { await context.close(); }
 });
 
-for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99'], ['2.0.2', 'd03b1eb'], ['2.1.0', '1df43ce']]) {
+for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99'], ['2.0.2', 'd03b1eb'], ['2.1.0', '1df43ce'], ['2.2.0', '1cd97a4']]) {
   test('Edge · Aggiornamento reale da ' + previous + ', record, coda e asset ufficiali offline', { timeout: 75_000 },
     () => verifyUpgrade(previous, baseline));
 }
@@ -1658,6 +1588,7 @@ async function verifyUpgrade(previous, baseline) {
   const release = await serve({ mount: '/Ithaca-Next/', readAsset: async path => latest ? readFile(new URL(path, root)) : Buffer.from(archive[path]) });
   const { context, page, errors } = await setup(390);
   try {
+    if (previous === '2.2.0') await context.route('https://*.workers.dev/**', route => route.abort());
     await page.goto(release.url);
     await heading(page, 'I miei viaggi');
     await page.waitForFunction(() => navigator.serviceWorker.controller);
@@ -1679,6 +1610,34 @@ async function verifyUpgrade(previous, baseline) {
       finally { archive.close(); }
       setPreference('currency', 'CHF');
     }, alreadyLinked);
+    const guestState = () => page.evaluate(async () => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const db = await openDatabase();
+      try {
+        const sync = createRepository(db).sync;
+        const [guest] = await sync.guests();
+        return { guest, queue: guest ? await sync.queued(guest.trip) : [] };
+      } finally { db.close(); }
+    });
+    let legacyGuest;
+    if (previous === '2.2.0') {
+      await page.evaluate(async () => {
+        const { openDatabase, createRepository } = await import('./src/db.js');
+        const { record, generalCategory } = await import('./src/model.js');
+        const { makeOperation } = await import('./src/sync/operations.js');
+        const db = await openDatabase();
+        try {
+          const repo = createRepository(db);
+          const trip = record({ name: 'Invito da migrare', startDate: null, endDate: null, color: 'terra' });
+          await repo.sync.joinGuest({ trip: trip.id, root: 'sintetico-guest-root', token: 'invito-sintetico', origin: 'https://test.workers.dev' });
+          await repo.sync.receive(makeOperation('synthetic-device', trip.id, [['trips', trip], ['categories', generalCategory(trip.id)]]
+            .map(([store, row]) => ({ store, id: row.id, before: null, after: row, parents: [] }))));
+          await repo.saveNote(record({ tripId: trip.id, text: 'Nota pendente dal vecchio invito' }), true);
+        } finally { db.close(); }
+      });
+      legacyGuest = await guestState();
+      assert.equal(legacyGuest.queue.length, 1);
+    }
     const settingsState = () => page.evaluate(async () => {
       const { openDatabase, createRepository } = await import('./src/db.js');
       const { defaultCurrency } = await import('./src/preferences.js');
@@ -1720,13 +1679,17 @@ async function verifyUpgrade(previous, baseline) {
       await blocker.close();
     }
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '2.2.0');
+    assert.equal(await versionShown(), '3.0.0');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');
     assert.deepEqual(await repositoryState(page, true), before);
     assert.equal(beforeSettings.schema, alreadyLinked ? 3 : 2);
     assert.deepEqual(await settingsState(), { ...beforeSettings, schema: 3 });
+    if (legacyGuest) {
+      const { trip, root, device } = legacyGuest.guest;
+      assert.deepEqual(await guestState(), { guest: { trip, root, device, legacy: true }, queue: legacyGuest.queue });
+    }
     const offline = await page.evaluate(async () => {
       const manifest = await (await fetch('./manifest.webmanifest')).json();
       const href = rel => document.querySelector('link[rel="' + rel + '"]').getAttribute('href');

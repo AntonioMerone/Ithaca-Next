@@ -2,7 +2,7 @@ import { config } from './config.js';
 
 const api = 'https://www.googleapis.com/drive/v3/';
 const uploads = 'https://www.googleapis.com/upload/drive/v3/files';
-const fileFields = 'id,name,mimeType,parents,appProperties,size,trashed,sha256Checksum';
+const fileFields = 'id,name,mimeType,parents,appProperties,size,trashed,sha256Checksum,resourceKey,ownedByMe,capabilities(canEdit,canShare,canAddChildren)';
 export const folderMime = 'application/vnd.google-apps.folder';
 export const quote = value => "'" + String(value).replace(/[\\']/g, '\\$&') + "'";
 export const property = (key, value) => 'appProperties has { key=' + quote(key) + ' and value=' + quote(value) + ' }';
@@ -10,13 +10,9 @@ export const validDriveId = value => typeof value === 'string' && /^[A-Za-z0-9_-
 
 export class DriveError extends Error {
   constructor(status, reason = '', retryAfter = 0, request = '') {
-    super(reason === 'deviceNotAuthorized' ? 'L’autorizzazione di questo dispositivo è stata revocata. Inserisci il codice Ithaca.'
-      : reason === 'inviteRevoked' ? 'Il link di accesso al viaggio è stato revocato.'
-      : reason === 'invitationsUnavailable' ? 'Il servizio inviti non è disponibile.'
-      : reason === 'administratorAuthorizationRequired' || reason === 'googleAccountMismatch' ? 'L’amministratore deve verificare l’autorizzazione dell’archivio ufficiale.'
-      : reason === 'gatewayNotConfigured' ? 'Il servizio dell’archivio ufficiale non è ancora configurato.'
-      : status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
+    super(status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
       : reason === 'storageQuotaExceeded' ? 'Lo spazio disponibile su Google Drive è esaurito.'
+      : reason === 'appNotAuthorizedToFile' ? 'Autorizza questa risorsa con Google Picker oppure aprila con Ithaca da Google Drive.'
       : status === 403 ? 'Google Drive non consente l’accesso alla risorsa o ha limitato le richieste.'
       : status === 404 ? 'La risorsa Drive è assente o non accessibile con questa autorizzazione.'
       : status === 429 || status >= 500 ? 'Google Drive è temporaneamente indisponibile o ha limitato le richieste.'
@@ -36,26 +32,40 @@ const wait = (ms, signal) => new Promise((resolve, reject) => {
   signal?.addEventListener('abort', cancel, { once: true });
 });
 
-export function createDriveClient(token, { signal, transport = fetch, sleep = wait, options = config } = {}) {
+export function createDriveClient(token, { signal, transport = fetch, sleep = wait, options = config, resource } = {}) {
+  const keys = new Map();
+  function remember(file) {
+    if (validDriveId(file?.id) && validDriveId(file.resourceKey)) keys.set(file.id, file.resourceKey);
+    return file;
+  }
+  remember(resource);
   function url(path, query = {}) {
     const result = new URL(path, api);
     for (const [k, v] of Object.entries(query)) if (v !== undefined) result.searchParams.set(k, String(v));
     if (result.origin !== 'https://www.googleapis.com') throw new Error('Endpoint Drive non autorizzato.');
     return result;
   }
-  async function send(path, { query, method = 'GET', body, json, headers = {}, allow = [] } = {}) {
+  async function send(path, { query, method = 'GET', body, json, headers = {}, allow = [], resume = false } = {}) {
     const target = url(path, query);
     const request = method + ' ' + target.pathname.replace(/(\/drive\/v3\/files\/)[A-Za-z0-9_-]+$/, '$1:id');
+    const referenced = new Set([resource?.id, target.pathname.split('/')[4], ...(json?.parents ?? []), query?.addParents, query?.removeParents]);
+    for (const match of (query?.q ?? '').matchAll(/'([A-Za-z0-9_-]+)' in parents/g)) referenced.add(match[1]);
+    const resourceKeys = [...referenced].filter(id => keys.has(id)).map(id => id + '/' + keys.get(id)).join(',');
     let response;
     try {
       response = await transport(target, { method, signal, cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', redirect: 'error',
-        headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+        headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(resourceKeys ? { 'X-Goog-Drive-Resource-Keys': resourceKeys } : {}),
+          ...(resume ? { 'X-GUploader-No-308': 'yes' } : {}), ...headers },
         body: json === undefined ? body : JSON.stringify(json)
       });
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
       throw new DriveError(0, '', 0, request);
+    }
+    if (resume && response.ok && response.headers.get('X-HTTP-Status-Code-Override') === '308') {
+      return new Response(null, { status: 308, headers: response.headers });
     }
     if (response.ok || allow.includes(response.status)) return response;
     const parsed = await response.json().catch(() => null);
@@ -77,7 +87,12 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     if (!validDriveId(id)) throw new Error('Identificativo Drive non valido.');
     return 'files/' + id;
   };
-  const get = id => read(idPath(id), { fields: fileFields });
+  const get = async id => remember(await read(idPath(id), { fields: fileFields }));
+  const permissionPath = id => idPath(id) + '/permissions';
+  function singlePermission(id, permissionId) {
+    if (!validDriveId(permissionId)) throw new Error('Autorizzazione Drive non valida.');
+    return permissionPath(id) + '/' + permissionId;
+  }
   async function confirmed(id) {
     try { return await get(id); }
     catch (error) { if (error.status !== 404) throw error; return null; }
@@ -143,16 +158,20 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
           headers: { 'X-Upload-Content-Type': metadata.mimeType, 'X-Upload-Content-Length': String(blob.size) } }));
         session = init.headers.get('Location');
         if (!session) throw new Error('Google Drive non ha restituito la sessione di upload.');
+        const target = url(session);
+        if (target.pathname !== new URL(uploads).pathname || !target.searchParams.has('upload_id')) {
+          throw new Error('Google Drive ha indicato una sessione di upload non valida.');
+        }
         while (offset < blob.size) {
           const end = Math.min(blob.size, offset + options.chunk);
           let response;
           try {
             response = await send(session, { method: 'PUT', body: blob.slice(offset, end, metadata.mimeType),
               headers: { 'Content-Type': metadata.mimeType, 'Content-Range': 'bytes ' + offset + '-' + (end - 1) + '/' + blob.size },
-              allow: [308] });
+              allow: [308], resume: true });
           } catch (error) {
             if (!isRetryableDriveError(error)) throw error;
-            response = await retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308] }));
+            response = await retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308], resume: true }));
           }
           if (response.status !== 308) {
             const completed = check(await response.json());
@@ -179,18 +198,37 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
   }
   return {
     about: () => read('about', { fields: 'user(emailAddress,permissionId),storageQuota(limit,usage)' }),
-    async list(query) {
+    remember,
+    async list(query, { includePermissions = false } = {}) {
       const files = [];
       let pageToken;
       do {
         const page = await read('files', { q: 'trashed=false and (' + query + ')', spaces: 'drive', pageSize: 100,
-          fields: 'nextPageToken,files(' + fileFields + ')', pageToken });
-        files.push(...(page.files || []));
+          fields: 'nextPageToken,files(' + fileFields + (includePermissions ? ',permissions(id,type,role,allowFileDiscovery,permissionDetails(inherited))' : '') + ')', pageToken });
+        files.push(...(page.files || []).map(remember));
         pageToken = page.nextPageToken;
       } while (pageToken);
       return files;
     },
     get,
+    async permissions(id) {
+      const permissions = [];
+      let pageToken;
+      do {
+        const page = await read(permissionPath(id), { pageToken, fields: 'nextPageToken,permissions(id,type,role,allowFileDiscovery,permissionDetails)' });
+        permissions.push(...page.permissions ?? []);
+        pageToken = page.nextPageToken;
+      } while (pageToken);
+      return permissions;
+    },
+    enableLink: (id, current) => retry(async () => (await send(current ? singlePermission(id, current.id) : permissionPath(id), {
+      method: current ? 'PATCH' : 'POST', query: { fields: 'id,type,role,allowFileDiscovery' },
+      json: { ...(!current && { type: 'anyone' }), role: 'writer', allowFileDiscovery: false }
+    })).json()),
+    revokeLink: async (id, permissionId) => {
+      try { await retry(() => send(singlePermission(id, permissionId), { method: 'DELETE' })); }
+      catch (error) { if (error.status !== 404) throw error; }
+    },
     async generateId() {
       const { ids } = await read('files/generateIds', { count: 1, space: 'drive' });
       if (!validDriveId(ids?.[0])) throw new Error('Google Drive non ha assegnato un identificativo valido.');

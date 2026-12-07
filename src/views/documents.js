@@ -235,21 +235,21 @@ export function viewer(ctx, file) {
   Promise.all([ctx.repo.getBlob(file.id), ctx.repo.sync.asset(file.id)]).then(async ([blob, asset]) => {
     if (!ctx.active()) return;
     const shared = ctx.sync.shared(file.tripId);
-    const revoked = ctx.sync.guest(file.tripId)?.revoked;
-    availability.textContent = join(blob ? 'Disponibile offline' : 'Copia locale assente', revoked ? 'Accesso remoto revocato' :
+    const needsInvitation = ctx.sync.guest(file.tripId)?.legacy;
+    availability.textContent = join(blob ? 'Disponibile offline' : 'Copia locale assente', needsInvitation ? 'Serve un nuovo invito Drive' :
       asset ? 'Confermato su Drive' : shared ? 'In attesa di sincronizzazione' : 'Archivio locale');
     if (!blob) {
       preview.replaceChildren(...[muted(shared ? navigator.onLine ? 'Il documento deve essere scaricato da Google Drive.' : 'Il documento deve essere scaricato. Torna online per aprirlo.' : 'Il file originale non è disponibile.'),
-        shared && navigator.onLine && !revoked && action('Scarica documento', () => ctx.run(async () => {
+        shared && navigator.onLine && !needsInvitation && action('Scarica documento', () => ctx.run(async () => {
           preview.replaceChildren(muted('Download in corso…'));
           try { await ctx.sync.download(file.id); if (ctx.active()) ctx.redraw(); }
           catch (error) { if (ctx.active()) { ctx.redraw(); ctx.toast(ctx.formError(error).message); } }
         }), { class: 'primary', icon: 'download' })].filter(Boolean));
       buttons.append(action('Scarica originale', () => ctx.run(async () => download(await ctx.sync.download(file.id), fileName(file))),
-        { attrs: { disabled: !asset || !navigator.onLine || Boolean(revoked) }, icon: 'download' }));
+        { attrs: { disabled: !asset || !navigator.onLine || Boolean(needsInvitation) }, icon: 'download' }));
       return;
     }
-    if (shared && asset && !revoked) removeLocal.hidden = false;
+    if (shared && asset && !needsInvitation) removeLocal.hidden = false;
     if (!ctx.active()) return;
     const name = fileName(file);
     buttons.prepend(action('Scarica originale', () => ctx.run(() => download(blob, name)), { class: 'primary', icon: 'download' }));

@@ -102,7 +102,7 @@ export function createRepository(db) {
   const write = async (action, { importing = false } = {}) => {
     const result = await transact(stores, 'readwrite', async t => {
       const binding = await t.get('syncState', 'binding');
-      if (!binding && !(await t.all('syncState')).some(row => row.id.startsWith('guest/'))) return action(t);
+      if (!binding && !(await t.all('syncState')).some(row => row.id.startsWith('guest/') || row.id.startsWith('drive-account/'))) return action(t);
       const journal = sync.capture(t, binding);
       const result = await action(journal.transaction);
       await journal.commit(importing);

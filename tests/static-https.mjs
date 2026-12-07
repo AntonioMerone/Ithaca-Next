@@ -43,19 +43,20 @@ try {
       return [response.status, response.headers.get('content-type')];
     }));
     const cached = (await Promise.all((await caches.keys()).map(async key => (await (await caches.open(key)).keys()).map(resource => resource.url)))).flat();
-    return { scope: reg.scope, statuses, version, oauthOrigin: config.origin, officialEndpoint: config.officialEndpoint, cached, failurePaths };
+    const policy = document.querySelector('meta[http-equiv="Content-Security-Policy"]').content;
+    return { scope: reg.scope, statuses, version, oauthOrigin: config.origin, policy, cached, failurePaths };
   });
   assert.equal(checks.scope, server.url);
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(checks.version, version);
   assert.equal(checks.oauthOrigin, 'https://antoniomerone.github.io');
-  assert.equal(checks.officialEndpoint, 'https://ithaca-next-drive.ithacamemory.workers.dev');
+  assert.doesNotMatch(checks.policy, /workers\.dev/);
   assert.ok(checks.cached.every(url => url.startsWith(checks.scope)));
   assert.deepEqual(checks.statuses.map(([status]) => status), [200, 200, 200, 200, 404, 404, 404, 404, 404, 404]);
   assert.match(checks.statuses[0][1], /^application\/manifest\+json/);
   for (const [, mime] of checks.statuses.slice(1, 4)) assert.match(mime, /^text\/javascript/);
   for (const path of checks.failurePaths) assert.ok(checks.cached.includes(new URL(path, server.url).href));
-  for (const path of ['.env', '.dev.vars', 'worker/index.js', 'worker/.dev.vars']) {
+  for (const path of ['.env', '.dev.vars', 'worker/index.js', 'worker/.dev.vars', 'src/sync/official.js']) {
     assert.equal(await page.evaluate(async path => (await fetch(path)).status, path), 404);
   }
   await context.setOffline(true);
@@ -69,8 +70,9 @@ try {
   await page.getByRole('heading', { name: 'Backup e ripristino', exact: true }).waitFor();
   await page.evaluate(() => { location.hash = '/settings/drive'; });
   await page.getByRole('heading', { name: 'Google Drive e sincronizzazione', exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Collega Google Drive', exact: true }).count(), 0);
-  await page.getByText('Autorizza il dispositivo', { exact: true }).waitFor();
+  const connect = page.getByRole('button', { name: 'Collega Google Drive', exact: true });
+  await connect.waitFor();
+  assert.equal(await connect.isDisabled(), true);
   console.log('Distribuzione HTTPS locale verificata su ' + mount + ' (' + count + ' file): .nojekyll, moduli SHA-256, scope PWA, esclusioni e avvio offline.');
 } finally {
   await browser?.close();
