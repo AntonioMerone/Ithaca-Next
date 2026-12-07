@@ -12,6 +12,8 @@ export function simulatedDrive() {
   let quota;
   let revoke;
   let rejectChanges;
+  let tokenRequests = 0;
+  let rejectNext;
   const origin = 'https://www.googleapis.com';
   const nextId = () => 'synthetic-' + ++serial;
   const meta = file => file?.metadata;
@@ -32,8 +34,8 @@ export function simulatedDrive() {
     const send = (json, status = 200) => route.fulfill({ json, status, headers });
     const error = (status, reason) => send({ error: { errors: [{ reason }] } }, status);
     if (method === 'OPTIONS') return route.fulfill({ status: 204, headers });
-    if (revoke || auth === 'Bearer synthetic-revoked') return error(401, 'authError');
-    assert.match(auth, /^Bearer synthetic-(primary|other)$/);
+    if (revoke || auth === 'Bearer synthetic-revoked' || rejectNext) { rejectNext = false; return error(401, 'authError'); }
+    assert.match(auth, /^Bearer synthetic-(primary|other|worker-\d+)$/);
     const path = url.pathname;
     if (path === '/drive/v3/about') {
       const emailAddress = auth.endsWith('other') ? 'altro@example.invalid' : 'viaggi@example.invalid';
@@ -111,6 +113,29 @@ export function simulatedDrive() {
     return send(file.metadata);
   }
   return {
+    async fetch(input, init) {
+      const request = new Request(input, init);
+      if (new URL(request.url).hostname === 'oauth2.googleapis.com') {
+        const form = await request.formData();
+        assert.equal(form.get('grant_type'), 'refresh_token');
+        assert.equal(form.get('refresh_token'), 'simulated-refresh');
+        assert.equal(form.get('client_secret'), 'simulated-server-secret');
+        return Response.json({ access_token: 'synthetic-worker-' + ++tokenRequests, expires_in: 3600,
+          scope: 'https://www.googleapis.com/auth/drive.file' });
+      }
+      const bytes = Buffer.from(await request.arrayBuffer());
+      return handle({ request: () => ({ url: () => request.url, method: () => request.method,
+        headers: () => Object.fromEntries(request.headers), postData: () => bytes.toString(), postDataBuffer: () => bytes,
+        postDataJSON: () => JSON.parse(bytes.toString()) }),
+      abort() { throw new TypeError('Trasferimento simulato interrotto'); },
+      fulfill({ json, status, headers, body, contentType }) {
+        if (json !== undefined) return Response.json(json, { status, headers });
+        return new Response(body, { status, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers });
+      } });
+    },
+    seed(metadata, bytes) { return save(metadata, bytes); },
+    tokens() { return tokenRequests; },
+    revokeOnce() { rejectNext = true; },
     async install(context) {
       await context.route(origin + '/**', handle);
       await context.route('https://accounts.google.com/gsi/client', route => route.fulfill({

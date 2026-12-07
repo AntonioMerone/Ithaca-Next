@@ -1,6 +1,28 @@
-# Ithaca Next 2.0.2 con Google Drive
+# Ithaca Next 2.1.0 con Google Drive
 
-## Configurazione Google Cloud
+## Attivazione dell’archivio ufficiale
+
+L’amministratore autorizza una volta l’account Google dedicato. Il Worker usa il refresh token per rinnovare autonomamente l’accesso a Drive. Ogni dispositivo entra nell’archivio con il codice Ithaca alla prima associazione, poi riutilizza la propria sessione.
+
+1. Nel progetto Google Cloud del client web già usato da Ithaca, verifica **Drive API** attiva, scope `drive.file` e, per un pubblico **External**, stato **In production**. Aggiungi `http://127.0.0.1:53682/oauth/callback` agli **URI di reindirizzamento autorizzati** dello stesso client. In modalità External/Testing Google rilascia per `drive.file` refresh token che scadono dopo sette giorni. La pagina pubblica non consente di verificare lo stato del progetto nella console privata. [Google OAuth e scadenza dei refresh token](https://developers.google.com/identity/protocols/oauth2#expiration) · [Flusso server Google OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+2. Copia `.env.example` in `.env` e imposta lì il segreto del client web. Se il segreto è stato condiviso, ruotalo prima in Google Cloud. Il programma riutilizza automaticamente l’ID client pubblico. Esegui `node worker/authorize.mjs`, apri il collegamento stampato e autorizza l’account ufficiale. Il comando recupera l’unico ITHACA già riconosciuto. Per indicare una cartella esistente usa `node worker/authorize.mjs --archive ID`. Usa `--create-root` solo per creare un archivio nuovo. Il programma salva le credenziali in `worker/.dev.vars` e mostra il codice Ithaca al primo rilascio. Conserva quel codice e consegnalo soltanto ai dispositivi autorizzati.
+3. Nel tuo account **Cloudflare Workers Free**, accedi con `npx.cmd wrangler@4 login`, quindi esegui il deploy del Worker e dei segreti con il comando seguente. Mantieni il piano Free. [Segreti dei Workers](https://developers.cloudflare.com/workers/configuration/secrets/) · [Quote Workers Free](https://developers.cloudflare.com/workers/platform/limits/)
+
+   ```powershell
+   npx.cmd wrangler@4 deploy --config worker/wrangler.toml --secrets-file worker/.dev.vars
+   ```
+
+4. Copia il solo URL HTTPS assegnato al Worker `.workers.dev` in `officialEndpoint` in `src/sync/config.js`, senza slash finale. Esegui `npm.cmd run release:static` e pubblica il pacchetto sul percorso GitHub Pages già in uso. L’endpoint resta vuoto finché l’amministratore non comunica l’indirizzo effettivo del Worker.
+
+### Verifica reale dopo il deploy
+
+Apri la 2.1.0 in due profili indipendenti. Nel pannello **Google Drive e sincronizzazione** usa **Autorizza e collega** con il codice Ithaca. Verifica che il secondo profilo recuperi gli stessi viaggi. Crea `ITHACA — Collaudo` e verifica tramite **Apri archivio su Google Drive** che compaiano `Documenti` e `_sync`. Carica un file sintetico superiore a 1 MiB e un formato privo di anteprima, scaricali nel secondo profilo e confronta le SHA-256. Aggiungi una nota offline, riapri la pagina, torna online e verifica che la nota arrivi una sola volta nell’altro profilo. La prima richiesta in un Worker appena avviato prova già il rinnovo tramite refresh token. Dopo la scadenza di un access token, verifica che una nuova sincronizzazione riesca senza login Google nei due profili. Conserva gli ID e gli esiti, senza condividere codice Ithaca o token.
+
+In caso di revoca da parte di Google o di cambio del segreto, ripeti l’autorizzazione amministrativa con lo stesso account e la stessa cartella, poi ridistribuisci i segreti. Se `worker/.dev.vars` viene conservato, lo script mantiene le sessioni dei dispositivi. Per revocarle tutte, ruota `ITHACA_DEVICE_KEY` sul Worker. Se il codice Ithaca è stato esposto, sostituisci anche `ITHACA_PAIRING_HASH` con l’hash di un nuovo codice casuale di 32 byte in Base64url. Il collegamento **Apri archivio** apre il sito Google Drive, dove valgono i permessi Google dell’utente. L’autorizzazione Ithaca da sola consente l’accesso tramite la PWA.
+
+## Google Drive personale facoltativo
+
+### Configurazione Google Cloud per il Drive personale
 
 1. Nel progetto Google Cloud dedicato apri **API e servizi → Libreria** e abilita **Google Drive API**.
 2. In **Google Auth Platform**, configura **Branding**, **Audience** e **Data Access**. Per un progetto con pubblico **External** in modalità **Testing**, aggiungi l’account dedicato nell’elenco **Test users**. Usa lo stesso account nelle due sessioni. Aggiungi come ambito `https://www.googleapis.com/auth/drive.file`.
@@ -13,7 +35,7 @@
 ## Primo collegamento e secondo dispositivo
 
 1. In Ithaca conserva un backup ZIP da **Impostazioni → Backup e ripristino**.
-2. Apri **Google Drive e sincronizzazione → Collega Google Drive** e scegli l’account dedicato. Ithaca mostra l’indirizzo verificato e cerca le cartelle ITHACA riconoscibili dai metadati applicativi.
+2. Apri **Google Drive e sincronizzazione → Impostazioni avanzate**, seleziona **Google Drive personale** e premi **Collega Google Drive**. Ithaca mostra l’indirizzo verificato e cerca le cartelle ITHACA riconoscibili dai metadati applicativi.
 3. Se c’è un archivio, leggine l’anteprima. Se ce ne sono più di uno, scegli quello previsto. Se l’archivio non compare, prova **Verifica cartella** con l’ID nell’URL di Drive. `drive.file` consente la lettura delle risorse che l’app può già aprire. Incollare l’ID non estende i permessi Drive. Se è il tuo primo archivio e non ne esiste già uno, scegli **Prepara nuovo archivio ITHACA**. Completane la creazione su un solo dispositivo, poi collega i successivi.
 4. Confronta il numero dei viaggi locali e su Drive, quindi conferma. Ithaca riconcilia gli ID esistenti, preservando i viaggi che hanno lo stesso nome e ID differenti. I viaggi recuperati appaiono in **I miei viaggi**.
 5. Sul secondo dispositivo apri lo stesso indirizzo di Ithaca, autorizza lo stesso account e conferma l’archivio già presente. Per verificare subito la ricezione premi **Sincronizza adesso**. Quando la pagina viene ricaricata o scade il token, usa **Ricollega Google Drive**. La coda resta in IndexedDB.

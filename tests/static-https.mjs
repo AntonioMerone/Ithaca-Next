@@ -54,6 +54,9 @@ try {
   assert.match(checks.statuses[0][1], /^application\/manifest\+json/);
   for (const [, mime] of checks.statuses.slice(1, 4)) assert.match(mime, /^text\/javascript/);
   for (const path of checks.failurePaths) assert.ok(checks.cached.includes(new URL(path, server.url).href));
+  for (const path of ['.env', '.dev.vars', 'worker/index.js', 'worker/.dev.vars']) {
+    assert.equal(await page.evaluate(async path => (await fetch(path)).status, path), 404);
+  }
   await context.setOffline(true);
   await page.reload();
   await page.getByRole('heading', { name: 'I miei viaggi', exact: true }).waitFor();
@@ -65,7 +68,8 @@ try {
   await page.getByRole('heading', { name: 'Backup e ripristino', exact: true }).waitFor();
   await page.evaluate(() => { location.hash = '/settings/drive'; });
   await page.getByRole('heading', { name: 'Google Drive e sincronizzazione', exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Collega Google Drive', exact: true }).isDisabled(), true);
+  assert.equal(await page.getByRole('button', { name: 'Collega Google Drive', exact: true }).count(), 0);
+  await page.getByText('Archivio ufficiale non ancora configurato', { exact: true }).waitFor();
   console.log('Distribuzione HTTPS locale verificata su ' + mount + ' (' + count + ' file): .nojekyll, moduli SHA-256, scope PWA, esclusioni e avvio offline.');
 } finally {
   await browser?.close();

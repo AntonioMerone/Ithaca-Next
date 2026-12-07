@@ -1,4 +1,25 @@
-# Report di consegna Ithaca Next 2.0.2 — Universal Files & Drive Fix
+# Report di consegna Ithaca Next 2.1.0 — Archivio ufficiale Google Drive
+
+## Integrazione e associazione degli archivi
+
+- L’archivio ufficiale è la modalità iniziale della PWA. Un Worker Cloudflare riceve il codice Ithaca alla prima associazione, emette una sessione per il dispositivo e accede a Google Drive con un refresh token conservato lato server. Verifica l’identità Google a ogni rinnovo e accetta solo richieste autenticate dirette alla radice ITHACA e alla sua gerarchia di viaggi. [Google OAuth lato server](https://developers.google.com/identity/protocols/oauth2/web-server) · [Segreti dei Cloudflare Workers](https://developers.cloudflare.com/workers/configuration/secrets/)
+- Il protocollo Drive, il registro `_sync`, gli ID e la coda IndexedDB sono riutilizzati. Le chiamate di sincronizzazione passano al Worker attraverso il client Drive esistente. Gli upload resumable passano in blocchi da 1 MiB e il Worker restituisce biglietti cifrati associati alla sessione del dispositivo. L’URL di upload Google e i token Google rimangono lato server. I download sono in streaming dal Worker. Gli originali vengono verificati con SHA-256 come nella 2.0.2.
+- Nelle impostazioni avanzate si può scegliere il Drive personale con l’OAuth esistente oppure sospendere la sincronizzazione con **Solo memoria locale**. La modalità locale lascia disponibile la coda per un’eventuale riattivazione dello stesso archivio. Per collegare una radice o un account diverso da quello già associato si usa un profilo browser separato. Il registro e le sue modifiche pendenti sono legati al loro archivio di origine.
+- Worker e utilità di autorizzazione sono in `worker/`. Il client ufficiale è in `src/sync/official.js`, con integrazione nei moduli `engine`, `storage`, `config` e `drive-client` e nel pannello Drive. Origine, scope PWA, manifest e schema IndexedDB restano quelli esistenti. Il pacchetto statico include `.nojekyll` e la nuova precache.
+
+## Verifiche di sicurezza e preparazione alla pubblicazione
+
+Il controllo della cronologia Git visibile non ha trovato file di configurazione riservati né occorrenze dei formati cercati per Client Secret Google, refresh token e chiavi private. `.env.example` contiene solo nomi e valori pubblici o vuoti. I file `.env` e `.dev.vars` sono ignorati. L’artefatto per GitHub Pages contiene le risorse pubbliche della PWA. Le credenziali effettive e lo stato dell’audience OAuth della console Google non sono disponibili in questo ambiente.
+
+Wrangler ha compilato il Worker in modalità `--dry-run`, senza pubblicarlo. **Il collaudo con Google Drive reale rimane aperto.** L’amministratore deve confermare lo stato OAuth, autorizzare l’account ufficiale, pubblicare il Worker e impostarne l’URL pubblico nella PWA. L’app resta operativa in locale finché il collegamento ufficiale non viene attivato. [Attivazione e prova su due dispositivi](ITHACA_GOOGLE_DRIVE_SETUP.md#attivazione-dellarchivio-ufficiale)
+
+## Esito delle regressioni 2.1.0
+
+- **18 prove di dominio superate**, comprese le 15 della 2.0.2. I nuovi casi verificano autorizzazione, rinnovo simulato del token Google, isolamento della cartella ITHACA, ripresa degli upload e integrità degli originali.
+- **24 prove Edge superate**, comprese le 22 della 2.0.2. Con Google simulato, due profili indipendenti hanno verificato il recupero dei viaggi, l’invio in entrambe le direzioni, la ripresa della coda offline e la riapertura senza login Google. Un terzo profilo ha verificato il rifiuto del collegamento a un archivio diverso. Gli aggiornamenti dalla 1.0.2, 2.0.1 e 2.0.2 hanno conservato record e file offline, oltre ad associazione e coda dove presenti. Per il PDF sintetico da 260 MiB è stato adeguato il tempo di attesa del test dopo un timeout durante il salvataggio.
+- **Verifica statica HTTPS superata** su `/Ithaca-Next/` con un server locale. Il pacchetto contiene 252 file, di cui 236 risorse in precache. Il test ha verificato scope e avvio offline, risposta 404 per configurazioni riservate, esclusione dei sorgenti del Worker e disponibilità dei moduli SHA-256.
+
+## Cronologia della versione 2.0.2
 
 ## Diagnosi della sincronizzazione
 

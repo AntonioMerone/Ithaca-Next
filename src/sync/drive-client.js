@@ -10,7 +10,10 @@ export const validDriveId = value => typeof value === 'string' && /^[A-Za-z0-9_-
 
 export class DriveError extends Error {
   constructor(status, reason = '', retryAfter = 0, request = '') {
-    super(status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
+    super(reason === 'deviceNotAuthorized' ? 'L’autorizzazione di questo dispositivo è stata revocata. Inserisci il codice Ithaca.'
+      : reason === 'administratorAuthorizationRequired' || reason === 'googleAccountMismatch' ? 'L’amministratore deve verificare l’autorizzazione dell’archivio ufficiale.'
+      : reason === 'gatewayNotConfigured' ? 'Il servizio dell’archivio ufficiale non è ancora configurato.'
+      : status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'
       : reason === 'storageQuotaExceeded' ? 'Lo spazio disponibile su Google Drive è esaurito.'
       : status === 403 ? 'Google Drive non consente l’accesso alla risorsa o ha limitato le richieste.'
       : status === 404 ? 'La risorsa Drive è assente o non accessibile con questa autorizzazione.'

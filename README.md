@@ -1,4 +1,4 @@
-# Ithaca Next 2.0.2 — Universal Files & Drive Fix
+# Ithaca Next 2.1.0 — Archivio ufficiale Google Drive
 
 Ithaca Next organizza viaggi, informazioni, itinerari, spese e documenti in una PWA personale. L’archivio risiede in IndexedDB sul dispositivo. L’app usa HTML, CSS e JavaScript con moduli ES e funziona offline dopo la prima preparazione della cache.
 
@@ -8,7 +8,9 @@ L’interfaccia locale si apre appena IndexedDB è pronto. Drive prosegue separa
 
 ## Google Drive e sincronizzazione
 
-Apri **Impostazioni → Google Drive e sincronizzazione**, autorizza l’account dedicato e conferma l’associazione con ITHACA. Il pannello mostra l’identificativo dell’archivio e le cartelle confermate dei viaggi. Ogni viaggio sincronizzato ha un’unica cartella `Documenti` per i file originali e una cartella `_sync` per il registro. Sul secondo dispositivo usa lo stesso account e scegli lo stesso ITHACA. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
+L’archivio ufficiale è la modalità predefinita. Dopo l’attivazione del Worker da parte dell’amministratore, inserisci una volta il codice Ithaca in **Impostazioni → Google Drive e sincronizzazione**. I dispositivi accedono alla stessa cartella ITHACA e il Worker rinnova automaticamente l’accesso Google. Ogni viaggio ha `Documenti` per gli originali e `_sync` per il registro. Le preferenze di dispositivo e i suggerimenti per le categorie restano in locale.
+
+In **Impostazioni avanzate** puoi scegliere Google Drive personale con OAuth oppure **Solo memoria locale**. Un dispositivo già associato conserva i dati e la coda del proprio archivio, anche quando sospendi la sincronizzazione. Per collegare una cartella o un account diverso usa un profilo browser separato. L’applicazione evita così di inviare dati a un altro archivio.
 
 Le modifiche vengono registrate insieme al salvataggio locale e inviate quando Ithaca è aperta, online e autorizzata. Le modifiche indipendenti si integrano. Se due dispositivi modificano lo stesso campo, dal pannello Drive puoi confrontare le versioni. Le eliminazioni esplicite si propagano agli altri dispositivi. Per un allegato già sincronizzato puoi rimuovere soltanto la copia sul dispositivo dal menu del visualizzatore.
 
@@ -42,6 +44,7 @@ Il database `ithaca-next`, le preferenze `ithaca-next:*`, il manifest e le cache
 | `src/app.js`, `src/application.js`, `src/router.js`, `src/ui.js` | Avvio e diagnostica, interfaccia locale, navigazione hash e componenti |
 | `src/db.js`, `src/model.js` | Schema, migrazioni, transazioni e vincoli |
 | `src/sync/` | OAuth, API Drive, coda transazionale, riconciliazione e trasferimenti |
+| `worker/` | Gateway Cloudflare per l’archivio ufficiale e autorizzazione amministrativa locale |
 | `src/dates.js`, `src/money.js`, `src/projections.js` | Date civili, fusi espliciti, valute e viste derivate |
 | `src/views/` | Schermate e azioni dell’applicazione |
 | `src/files.js`, `src/backup.js`, `src/zip-index.js`, `src/legacy.js` | Allegati, convalida ZIP e adattatore JSON storico |
@@ -76,7 +79,7 @@ npm.cmd ci
 npm.cmd run test:browser
 ```
 
-Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e un adattatore Drive simulato. Le prove installano le versioni 1.0.2 e 2.0.1 dalla cronologia Git e passano alla 2.0.2 sullo stesso indirizzo. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build su HTTPS al percorso `/Ithaca-Next/`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
+Il collaudo browser usa Edge installato e profili temporanei. Per un altro canale Chromium compatibile, imposta `ITHACA_BROWSER_CHANNEL`. I test usano dati sintetici e simulano Google alle spalle del Worker. Le prove installano le versioni 1.0.2, 2.0.1 e 2.0.2 dalla cronologia Git e passano alla 2.1.0 sullo stesso indirizzo. Esegui `npm.cmd run test:static` con OpenSSL nel PATH o indicato da `ITHACA_OPENSSL` per verificare la build su HTTPS al percorso `/Ithaca-Next/`. Il [report finale](ITHACA_NEXT_REPORT.md) distingue verifiche automatiche e collaudo reale.
 
 ## Commit e push
 
@@ -86,10 +89,10 @@ Da PowerShell, nella cartella del progetto, aggiungi esplicitamente i file del p
 $ithacaRepo = (Get-Location).Path
 function Invoke-IthacaGit { & git -c "safe.directory=$ithacaRepo" -C $ithacaRepo @args }
 Invoke-IthacaGit status --short --branch
-Invoke-IthacaGit add -- .nojekyll README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html sw.js sw-assets.js package.json package-lock.json src tests
+Invoke-IthacaGit add -- .gitignore .env.example .nojekyll README.md ITHACA_NEXT_REPORT.md ITHACA_GOOGLE_DRIVE_SETUP.md index.html sw.js sw-assets.js package.json package-lock.json src tests worker
 Invoke-IthacaGit diff --cached --name-status
 Invoke-IthacaGit diff --cached --check
-Invoke-IthacaGit commit -m "Release Ithaca Next 2.0.2 - Universal Files and Drive Fix"
+Invoke-IthacaGit commit -m "Release Ithaca Next 2.1.0 - Official Drive gateway"
 Invoke-IthacaGit remote get-url origin
 Invoke-IthacaGit push origin Main
 ```
@@ -98,7 +101,7 @@ Il ramo locale `Main` segue `origin/Main`. Il push usa il remoto e l’upstream 
 
 ## Pubblicazione statica HTTPS
 
-1. Esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le risorse pubbliche, le licenze e `.nojekyll` in `dist/ithaca-next/`. Backup, archivi personali, `node_modules`, file temporanei, test e screenshot restano fuori da questo artefatto.
+1. Attiva il Worker, imposta il suo URL pubblico e poi esegui `npm.cmd run release:static`. Il comando rigenera la precache e copia le risorse pubbliche, le licenze e `.nojekyll` in `dist/ithaca-next/`. Worker, credenziali, backup, `node_modules`, test e screenshot restano fuori da questo artefatto. [Attivazione del Worker](ITHACA_GOOGLE_DRIVE_SETUP.md#attivazione-dellarchivio-ufficiale)
 2. In **Settings → Pages**, mantieni la sorgente già configurata e il percorso pubblico `/Ithaca-Next/`. Se usi **Deploy from a branch** con `Main` e `/(root)`, verifica che `.nojekyll` sia incluso nel commit alla radice. Il push attiva la pubblicazione. Se pubblichi l’artefatto `dist/ithaca-next/`, includi anche lì `.nojekyll`. [Sorgenti GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 3. Attendi il completamento del deploy. Verifica che i due moduli SHA-256 rispondano con HTTP 200 e un tipo MIME JavaScript. Riapri [Ithaca Next](https://antoniomerone.github.io/Ithaca-Next/), accetta l’aggiornamento quando compare e controlla **Impostazioni**, i viaggi esistenti e la riapertura offline.
 

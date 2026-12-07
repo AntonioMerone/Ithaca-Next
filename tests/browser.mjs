@@ -11,6 +11,7 @@ import { chromium } from 'playwright-core';
 import { serve } from './server.mjs';
 import { demo, samplePdf, samplePng } from './fixtures.mjs';
 import { simulatedDrive } from './drive-fixture.mjs';
+import { pairingCode, root as officialRoot, simulatedOfficialDrive, workerUrl } from './official-fixture.mjs';
 import { addDays, today } from '../src/dates.js';
 import { formatMoney } from '../src/money.js';
 import { record, tripPalette } from '../src/model.js';
@@ -59,6 +60,11 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const tab = (page, name) => link(page.getByRole('navigation', { name: 'Navigazione viaggio' }), name);
 const main = page => page.getByRole('main');
 const byText = (page, text) => page.getByText(text, { exact: true });
+async function selectStorageMode(page, mode) {
+  const chooser = page.getByLabel('Archivio', { exact: true });
+  if (!await chooser.isVisible()) await byText(page, 'Impostazioni avanzate').click();
+  if (await chooser.inputValue() !== mode) await chooser.selectOption(mode);
+}
 const screenshot = async (page, name) => {
   if (!releaseScreens.has(name)) return;
   await page.mouse.move(0, 0);
@@ -468,7 +474,10 @@ test('Edge · PDF di 260 MiB, ZIP oltre 250 MB, cancellazione e ripristino offli
     await button(page, 'Aggiungi documenti').click();
     await page.locator('input[type=file]').setInputFiles(original);
     await button(page, 'Salva file').click();
-    await byText(page, name).waitFor(waitOptions);
+    await byText(page, name).waitFor({ timeout: 35_000 }).catch(async error => {
+      const alerts = await page.getByRole('alert').allTextContents();
+      throw new Error('Salvataggio del PDF grande: ' + (alerts.filter(Boolean).join(' · ') || 'nessun avviso mostrato'), { cause: error });
+    });
     assert.equal((await repositoryState(page)).files[0].size, originalSize);
     await page.getByRole('link', { name: new RegExp(name, 'u') }).click();
     await byText(page, 'Pagina 1 di 2').waitFor();
@@ -922,6 +931,7 @@ test('Edge · Drive simulato, due archivi indipendenti, offline, conflitti, orig
   const openDrive = async page => {
     await page.goto(server.url + '#/settings/drive');
     await heading(page, 'Google Drive e sincronizzazione');
+    await selectStorageMode(page, 'personal');
   };
   const identify = async (page, buttonLabel, outcome = 'primary') => {
     await page.waitForFunction(() => window.google?.accounts?.oauth2);
@@ -1153,6 +1163,7 @@ test('Edge · Archiviazione universale su due dispositivi, cartelle immediate e 
   const driveSettings = async page => {
     await page.evaluate(() => { location.hash = '/settings/drive'; });
     await heading(page, 'Google Drive e sincronizzazione');
+    await selectStorageMode(page, 'personal');
     await page.waitForFunction(() => window.google?.accounts?.oauth2);
   };
   const synced = page => byText(page, 'Informazioni sincronizzate').waitFor(waitOptions);
@@ -1275,6 +1286,133 @@ test('Edge · Archiviazione universale su due dispositivi, cartelle immediate e 
   } finally { await Promise.all([first.context.close(), second.context.close()]); }
 });
 
+test('Edge · Archivio ufficiale su due dispositivi, ripartenza senza login Google e coda offline', { timeout: 90_000 }, async () => {
+  const project = new URL('../', import.meta.url);
+  const release = await serve({ readAsset: async path => {
+    const data = await readFile(new URL(path, project));
+    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace("officialEndpoint: ''", "officialEndpoint: '" + workerUrl + "'")) : data;
+  } });
+  const gateway = simulatedOfficialDrive(new URL(release.url).origin);
+  const first = await setup(390);
+  const second = await setup(430);
+  const personalProfile = await setup(390);
+  const [A, B] = [first.page, second.page];
+  let googleRequests = 0;
+  const settings = async page => {
+    await page.evaluate(() => { location.hash = '/settings/drive'; });
+    await heading(page, 'Google Drive Ithaca — Archivio ufficiale');
+  };
+  const authorize = async (page, code = pairingCode) => {
+    await page.getByLabel('Codice Ithaca', { exact: true }).fill(code);
+    await button(page, 'Autorizza e collega').click();
+  };
+  const waitSync = async page => {
+    await button(page, 'Sincronizza adesso').waitFor(waitOptions);
+    await byText(page, 'Informazioni sincronizzate').waitFor(waitOptions);
+  };
+  const pending = page => page.evaluate(async () => {
+    const { openDatabase, createRepository } = await import('./src/db.js');
+    const db = await openDatabase();
+    try { return (await createRepository(db).sync.queued()).length; }
+    finally { db.close(); }
+  });
+  try {
+    for (const { context } of [first, second, personalProfile]) {
+      await gateway.install(context);
+      await context.route('https://accounts.google.com/**', route => { googleRequests++; return route.abort(); });
+    }
+    await A.goto(release.url);
+    await heading(A, 'I miei viaggi');
+    const trip = await addTrip(A, 'Cina');
+    await settings(A);
+    assert.equal(await button(A, 'Collega Google Drive').count(), 0);
+    await authorize(A, 'a'.repeat(43));
+    await byText(A, 'Codice Ithaca non valido.').waitFor(waitOptions);
+    await authorize(A);
+    await waitSync(A);
+    const tripFolder = gateway.drive.files().find(file => file.appProperties.kind === 'trip');
+    assert.equal(tripFolder.name, 'Cina');
+    assert.deepEqual(tripFolder.parents, [officialRoot]);
+    assert.deepEqual(gateway.drive.files().filter(file => file.parents?.includes(tripFolder.id)).map(file => file.name).sort(), ['Documenti', '_sync']);
+    gateway.drive.revokeOnce();
+    await button(A, 'Sincronizza adesso').click();
+    await A.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
+    assert.equal(gateway.drive.tokens(), 2);
+
+    await A.evaluate(path => { location.hash = path; }, trip + '/documents');
+    await heading(A, 'Documenti');
+    await button(A, 'Aggiungi documenti').click();
+    const original = Buffer.alloc(3 * 1024 * 1024 + 17, 91);
+    await A.locator('input[type=file]').setInputFiles({ name: 'Originale.ignoto', mimeType: 'application/x-ithaca', buffer: original });
+    gateway.drive.loseResponse('asset');
+    await button(A, 'Salva file').click();
+    await byText(A, 'Originale.ignoto').waitFor(waitOptions);
+    await A.getByText(/confermato su Drive/).waitFor(waitOptions);
+
+    await B.goto(release.url);
+    await heading(B, 'I miei viaggi');
+    await settings(B);
+    await authorize(B);
+    await waitSync(B);
+    const state = await repositoryState(B, true);
+    assert.equal(state.trips[0].name, 'Cina');
+    assert.equal(Buffer.from(state.blobs[0].sha).toString('hex'), digest(original));
+
+    await B.waitForFunction(() => navigator.serviceWorker.controller, null, { timeout: 15_000 });
+    await second.context.setOffline(true);
+    await B.evaluate(async () => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const { record } = await import('./src/model.js');
+      const db = await openDatabase();
+      const repo = createRepository(db);
+      try {
+        const [trip] = (await repo.snapshot()).trips;
+        await repo.saveNote(record({ tripId: trip.id, text: 'Nota dal secondo dispositivo' }), true);
+      } finally { db.close(); }
+    });
+    assert.equal(await pending(B), 1);
+    await B.reload();
+    await heading(B, 'Google Drive Ithaca — Archivio ufficiale');
+    assert.equal(await pending(B), 1);
+    await second.context.setOffline(false);
+    await waitSync(B);
+    assert.equal(await pending(B), 0);
+    assert.equal(await B.getByLabel('Codice Ithaca').count(), 0);
+    await settings(A);
+    await button(A, 'Sincronizza adesso').click();
+    await A.waitForFunction(() => [...document.querySelectorAll('button')].some(element => element.textContent === 'Sincronizza adesso' && !element.disabled));
+    assert.equal((await repositoryState(A)).notes[0].text, 'Nota dal secondo dispositivo');
+    await selectStorageMode(B, 'local');
+    await B.locator('p[role=status]').filter({ hasText: 'Solo memoria locale' }).waitFor(waitOptions);
+    assert.equal(await button(B, 'Sincronizza adesso').count(), 0);
+    await selectStorageMode(B, 'official');
+    await waitSync(B);
+    assert.equal(googleRequests, 0);
+    assert.equal(gateway.drive.files().filter(file => file.appProperties.kind === 'asset').length, 1);
+    const C = personalProfile.page;
+    await C.goto(release.url);
+    await heading(C, 'I miei viaggi');
+    await addTrip(C, 'Viaggio di un altro archivio');
+    await C.evaluate(async () => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const db = await openDatabase();
+      try { await createRepository(db).sync.bind({ root: 'synthetic-personal-root', account: { id: 'other', email: 'other@example.invalid' } }); }
+      finally { db.close(); }
+    });
+    const oldQueue = await pending(C);
+    await settings(C);
+    await authorize(C);
+    await C.getByRole('alert').getByText(/già associato a un altro Drive/).waitFor(waitOptions);
+    assert.ok(oldQueue > 0);
+    assert.equal(await pending(C), oldQueue);
+    assert.equal((await repositoryState(C)).trips[0].name, 'Viaggio di un altro archivio');
+    assert.equal(gateway.drive.files().filter(file => file.appProperties.kind === 'trip').length, 1);
+    assert.deepEqual(first.errors, []);
+    assert.deepEqual(second.errors, []);
+    assert.deepEqual(personalProfile.errors, []);
+  } finally { await Promise.all([first.context.close(), second.context.close(), personalProfile.context.close()]); await release.close(); }
+});
+
 test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services non disponibile', { timeout: 40_000 }, async () => {
   const { context, page, errors } = await setup(390);
   let googleRequests = 0;
@@ -1301,6 +1439,8 @@ test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services n
     await page.waitForFunction(() => navigator.serviceWorker.controller);
     await page.evaluate(() => { location.hash = '/settings/drive'; });
     await heading(page, 'Google Drive e sincronizzazione');
+    assert.equal(googleRequests, 0);
+    await selectStorageMode(page, 'personal');
     await page.getByRole('alert').getByText(/Google Identity Services non disponibile/).waitFor(waitOptions);
     assert.equal(googleRequests, 1);
     await page.evaluate(() => { location.hash = '/'; });
@@ -1339,7 +1479,7 @@ test('Edge · Diagnostica per un modulo assente e compatibilità della shell 2.0
   } finally { await context.close(); }
 });
 
-for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99']]) {
+for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99'], ['2.0.2', 'd03b1eb']]) {
   test('Edge · Aggiornamento reale da ' + previous + ', record, coda e asset ufficiali offline', { timeout: 75_000 },
     () => verifyUpgrade(previous, baseline));
 }
@@ -1347,7 +1487,7 @@ for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d
 async function verifyUpgrade(previous, baseline) {
   const root = new URL('../', import.meta.url);
   const gitRoot = fileURLToPath(root).replaceAll('\\', '/').replace(/\/$/, '');
-  const alreadyLinked = previous === '2.0.1';
+  const alreadyLinked = previous !== '1.0.2';
   const archive = unzipSync(execFileSync('git', ['-c', 'safe.directory=' + gitRoot, 'archive', '--format=zip', baseline,
     'src', 'assets', 'vendor', 'index.html', 'manifest.webmanifest', 'sw.js', 'sw-assets.js'], { cwd: gitRoot, maxBuffer: 20 * 1024 * 1024 }));
   let latest = false;
@@ -1416,7 +1556,7 @@ async function verifyUpgrade(previous, baseline) {
       await blocker.close();
     }
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '2.0.2');
+    assert.equal(await versionShown(), '2.1.0');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');

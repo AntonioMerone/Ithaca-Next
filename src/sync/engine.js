@@ -4,6 +4,7 @@ import { createDriveClient, isRetryableDriveError } from './drive-client.js';
 import { loadIdentity, requestDriveToken } from './google-auth.js';
 import { createArchive, discover, runProbe, tags, verifyRoot } from './archive.js';
 import { projectTrip } from './operations.js';
+import { officialConfigured, officialDriveClient, pairDevice, usableDevice } from './official.js';
 
 const online = () => navigator.onLine !== false;
 const stopped = () => new DOMException('Sincronizzazione interrotta.', 'AbortError');
@@ -14,6 +15,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   const transfers = new Map();
   const owner = newId();
   let credential;
+  let access = { mode: 'official' };
   let controller;
   let working;
   let timer;
@@ -21,26 +23,41 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   let retryAfter = 0;
   let consecutiveErrors = 0;
   let automaticPaused = false;
-  let status = { binding: null, queue: [], conflicts: [], imports: [], missing: [], documents: [], authorized: false, phase: '', error: '', online: online() };
+  let status = { mode: 'official', officialConfigured, binding: null, queue: [], conflicts: [], imports: [], missing: [], documents: [],
+    authorized: false, phase: '', error: '', online: online() };
+
+  const activeSession = () => access.mode === 'official' && usableDevice(access.device) ? access.device :
+    access.mode === 'personal' && credential?.expires > Date.now() ? credential : null;
+  const driveFor = (session, options = {}) => session.origin ? officialDriveClient(session, options) : client(session.token, options);
+  const matchesBinding = (session, binding) => session.account.id === binding.account.id && (!session.origin || session.root === binding.root);
 
   function publish(value) {
-    status = { ...status, ...value, online: online(), authorized: Boolean(credential && credential.expires > Date.now()) };
+    status = { ...status, ...value, mode: access.mode, online: online(), authorized: Boolean(activeSession()) };
     for (const listener of listeners) listener(status);
   }
-  async function refresh() { publish(await store.stats()); return status; }
+  async function refresh() {
+    const selection = await store.access();
+    const selectionChanged = access.mode !== selection.mode || access.device?.token !== selection.device?.token;
+    access = selection;
+    if (selectionChanged) publish({});
+    publish(await store.stats());
+    return status;
+  }
   function authorizeAgain(error) {
     credential = undefined;
     clearTimeout(expiry);
-    controller?.abort(stopped());
-    publish({ error });
+    if (access.mode === 'personal') {
+      controller?.abort(stopped());
+      publish({ error });
+    }
   }
   function authorized() {
     requireValue(online(), 'Sei offline. Le modifiche rimangono salvate su questo dispositivo.');
-    if (!credential || credential.expires <= Date.now()) {
-      authorizeAgain('Ricollega Google Drive per sincronizzare.');
-      throw new Error('Ricollega Google Drive per sincronizzare.');
-    }
-    return credential;
+    const session = activeSession();
+    const message = access.mode === 'official' ? 'Autorizza il dispositivo per usare l’archivio ufficiale.' :
+      access.mode === 'local' ? 'Il dispositivo usa soltanto l’archivio locale.' : 'Ricollega Google Drive per sincronizzare.';
+    requireValue(session, message);
+    return session;
   }
   function report(error) {
     if (error?.name === 'AbortError') return;
@@ -49,6 +66,12 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     const diagnostic = [status.step, request].filter(Boolean).join(' · ');
     if (diagnostic) console.warn('[Ithaca Drive]', diagnostic);
     publish({ diagnostic });
+    if (error?.status === 401 && access.mode === 'official') {
+      const token = access.device?.token;
+      access = { mode: 'official' };
+      publish({ error: error.message });
+      return store.forgetDevice(token).catch(() => {});
+    }
     if (error?.status === 401) authorizeAgain(error.message);
     else {
       const local = error?.name === 'QuotaExceededError' ? 'Spazio locale insufficiente. I dati già salvati restano disponibili.'
@@ -132,20 +155,27 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   function sync(manual = true) {
     if (working) return working;
     working = coordinated(async () => {
-      const binding = await store.binding();
-      if (!binding?.enabled || !manual && (!binding.automatic || automaticPaused)) return false;
+      const [binding, selection] = await Promise.all([store.binding(), store.access()]);
+      access = selection;
+      if (!binding?.enabled || access.mode === 'local' || !manual && (!binding.automatic || automaticPaused)) return false;
+      const mode = access.mode;
       const session = authorized();
-      requireValue(session.account.id === binding.account.id, 'Accedi con lo stesso account associato a questo archivio.');
+      requireValue(matchesBinding(session, binding), 'Accedi con lo stesso account e archivio associati a questo dispositivo.');
       controller = new AbortController();
       const { signal } = controller;
-      const drive = client(session.token, { signal });
+      const drive = driveFor(session, { signal });
       const remote = archive(drive, binding);
+      async function keepSelection() {
+        signal.throwIfAborted();
+        const now = await store.access();
+        if (now.mode !== mode || mode === 'official' && now.device?.token !== session.token) throw stopped();
+      }
       publish({ phase: 'sync', error: '', diagnostic: '', step: 'Verifica archivio ITHACA' });
       try {
         await verifyRoot(drive, binding.root);
         const provisioned = new Set();
         for (const item of await store.queued()) {
-          signal.throwIfAborted();
+          await keepSelection();
           if (provisioned.has(item.tripId)) continue;
           publish({ step: 'Creazione delle cartelle del viaggio' });
           await remote.provision(await store.operation(item.id));
@@ -154,7 +184,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         publish({ step: 'Lettura del registro remoto' });
         await pull(drive, remote, binding.cursor, signal);
         for (const item of await store.queued()) {
-          signal.throwIfAborted();
+          await keepSelection();
           const op = await store.operation(item.id);
           publish({ step: 'Invio delle modifiche in attesa' });
           await store.receive(await remote.push(op, (row, sent, size) => {
@@ -174,7 +204,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
           publish({ step: 'Download e verifica dei documenti' });
           let downloadError;
           for (const id of (await store.stats()).missing) {
-            signal.throwIfAborted();
+            await keepSelection();
             try { await fetchAsset(id, drive, binding); }
             catch (error) {
               if (error.status === 401 || signal.aborted) throw error;
@@ -190,8 +220,8 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         automaticPaused = false;
         return true;
       } finally { controller = undefined; publish({ phase: '', uploading: undefined }); }
-    }).catch(error => {
-      report(error);
+    }).catch(async error => {
+      await report(error);
       if (error.name !== 'AbortError' && online()) {
         automaticPaused = !error.recoverable && !isRetryableDriveError(error);
         retryAfter = Date.now() + Math.min(300_000, config.interval * 2 ** Math.min(5, consecutiveErrors++)) * (.8 + Math.random() * .4);
@@ -207,6 +237,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   }
 
   async function connect() {
+    requireValue(access.mode === 'personal', 'Scegli Google Drive personale nelle impostazioni avanzate.');
     requireValue(online(), 'Serve una connessione Internet per autorizzare Google Drive.');
     requireValue(!working, 'Attendi il completamento della sincronizzazione in corso.');
     publish({ phase: 'auth', error: '', diagnostic: '', step: 'Autorizzazione Google', account: undefined, roots: undefined, preview: undefined, storageQuota: undefined });
@@ -244,6 +275,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   }
 
   async function preview(id) {
+    requireValue(access.mode === 'personal', 'Scegli Google Drive personale nelle impostazioni avanzate.');
     const session = authorized();
     const drive = client(session.token, {});
     if (id) await verifyRoot(drive, id);
@@ -262,6 +294,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     return details;
   }
   async function bind() {
+    requireValue(access.mode === 'personal', 'Scegli Google Drive personale nelle impostazioni avanzate.');
     const session = authorized();
     requireValue(status.preview && !status.binding, 'Verifica l’anteprima del primo collegamento.');
     requireValue(status.preview.local === (await repo.snapshot()).trips.length, 'L’archivio locale è cambiato. Aggiorna l’anteprima e conferma di nuovo.');
@@ -288,6 +321,21 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   const connectivity = () => { if (!online()) controller?.abort(stopped()); publish({}); awaken(); };
   const foreground = () => { if (document.visibilityState !== 'hidden') awaken(); };
 
+  async function enableOfficial(code) {
+    requireValue(access.mode === 'official' && online(), 'Apri l’archivio ufficiale mentre sei online.');
+    publish({ phase: 'auth', error: '', diagnostic: '', step: 'Autorizzazione del dispositivo' });
+    try {
+      const device = await pairDevice(code);
+      const result = await coordinated(async () => { await store.authorizeDevice(device); return true; });
+      requireValue(result, 'Un’altra scheda sta già associando l’archivio.');
+      automaticPaused = false;
+      retryAfter = 0;
+      await refresh();
+      publish({ storageQuota: device.storageQuota });
+    } finally { publish({ phase: '', step: '' }); }
+    return sync();
+  }
+
   return {
     get current() { return status; },
     shared(tripId) { return Boolean(status.binding && !status.imports.includes(tripId)); },
@@ -299,27 +347,52 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       addEventListener('offline', connectivity);
       document.addEventListener('visibilitychange', foreground);
       await refresh();
+      schedule(100);
     },
     prepare, connect, preview, bind, sync, refresh, report,
+    enableOfficial,
+    async setMode(mode) {
+      clearTimeout(timer);
+      controller?.abort(stopped());
+      await working;
+      await store.setMode(mode);
+      automaticPaused = false;
+      retryAfter = 0;
+      access = await store.access();
+      const session = activeSession();
+      if (session && status.binding && matchesBinding(session, status.binding) && !status.binding.enabled) {
+        await store.update({ enabled: true });
+      }
+      publish({ error: '', diagnostic: '', preview: undefined, roots: undefined, account: credential?.account,
+        storageQuota: mode === 'official' ? access.device?.storageQuota : undefined });
+      awaken();
+    },
     async settings(value) { await store.update(value); await refresh(); schedule(100); },
     async disconnect() {
-      authorizeAgain('');
+      if (access.mode === 'official') {
+        controller?.abort(stopped());
+        await store.forgetDevice(access.device?.token);
+      } else authorizeAgain('');
       publish({ preview: undefined, roots: undefined, account: undefined, storageQuota: undefined });
       await store.update({ enabled: false });
       await refresh();
       schedule();
     },
-    async probe(id) { return runProbe(client(authorized().token, {}), id); },
+    async probe(id) {
+      requireValue(access.mode === 'personal', 'Per la prova tecnica usa un archivio personale di collaudo.');
+      return runProbe(client(authorized().token, {}), id);
+    },
     async acceptImports() { await store.acceptImports(); awaken(); },
     async resolve(conflict, variant) { await store.resolve(conflict, variant); awaken(); },
     async download(id) {
       const local = await repo.getBlob(id);
       if (local) return local;
+      access = await store.access();
       const session = authorized();
       const binding = await store.binding();
-      requireValue(binding?.enabled && session.account.id === binding.account.id, 'Ricollega Google Drive per scaricare il documento.');
-      try { return await fetchAsset(id, client(session.token, {}), binding, true); }
-      catch (error) { report(error); throw error; }
+      requireValue(binding?.enabled && matchesBinding(session, binding), 'Collega l’archivio associato per scaricare il documento.');
+      try { return await fetchAsset(id, driveFor(session), binding, true); }
+      catch (error) { await report(error); throw error; }
       finally { awaken(); }
     },
     async ensureBackup(tripId) {

@@ -118,6 +118,13 @@ export function createSyncStorage(transact, stores, changed) {
     await append(t, binding, tripId, events);
   }
 
+  async function bindArchive(t, value) {
+    requireValue(!await state(t), 'Questo archivio è già associato a Google Drive.');
+    const binding = { id: 'binding', device: newId(), enabled: true, automatic: true, downloads: true, ...value };
+    await t.add('syncState', binding);
+    for (const row of await t.all('trips')) await stageTrip(t, binding, row.id);
+  }
+
   return {
     capture(t, binding) {
       const staged = new Map();
@@ -167,14 +174,31 @@ export function createSyncStorage(transact, stores, changed) {
     },
     binding: () => read(['syncState'], state),
     async bind(value) {
+      await write(t => bindArchive(t, value));
+      changed();
+    },
+    access: () => read(['syncState'], async t => ({ mode: (await t.get('syncState', 'driveMode'))?.value ?? 'official',
+      device: (await t.get('syncState', 'officialDevice'))?.value })),
+    async setMode(mode) {
+      requireValue(['official', 'personal', 'local'].includes(mode), 'Scegli una modalità di archiviazione valida.');
+      await write(t => t.put('syncState', { id: 'driveMode', value: mode }));
+      changed();
+    },
+    async authorizeDevice(device) {
       await write(async t => {
-        requireValue(!await state(t), 'Questo archivio è già associato a Google Drive.');
-        const binding = { id: 'binding', device: newId(), enabled: true, automatic: true, downloads: true, ...value };
-        await t.add('syncState', binding);
-        for (const row of await t.all('trips')) await stageTrip(t, binding, row.id);
+        requireValue(((await t.get('syncState', 'driveMode'))?.value ?? 'official') === 'official', 'Seleziona prima l’archivio ufficiale.');
+        const binding = await state(t);
+        requireValue(!binding || binding.root === device.root && binding.account.id === device.account.id,
+          'Questo archivio locale è già associato a un altro Drive. Usa un profilo del browser separato per l’archivio ufficiale.');
+        if (binding) await t.put('syncState', { ...binding, enabled: true });
+        else await bindArchive(t, { root: device.root, account: device.account });
+        await t.put('syncState', { id: 'officialDevice', value: device });
       });
       changed();
     },
+    forgetDevice: token => write(async t => {
+      if (token && (await t.get('syncState', 'officialDevice'))?.value.token === token) await t.remove('syncState', 'officialDevice');
+    }),
     update: value => write(async t => {
       const binding = await state(t);
       if (binding) await t.put('syncState', { ...binding, ...value });
