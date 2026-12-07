@@ -89,13 +89,13 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
     cachedFolders.set(key, remote);
     return remote.id;
   }
-  async function structures(op, rename) {
+  async function structures(op) {
     requireValue(!sharedFolder || op.tripId === sharedFolder.appProperties.trip, 'Il registro non appartiene al viaggio condiviso.');
     const trip = await storage.trip(op.tripId);
     const tripEvent = op.events.find(event => event.store === 'trips');
     const name = trip?.name ?? tripEvent?.after?.name ?? tripEvent?.before?.name ?? await storage.lastTripName(op.tripId);
     requireValue(name, 'Il nome del viaggio in attesa non è disponibile.');
-    const parent = await folder(name, fileTag('trip', op.tripId), op.tripId, root, rename);
+    const parent = await folder(name, fileTag('trip', op.tripId), op.tripId, root);
     return {
       trip: parent,
       documents: await folder('Documenti', fileTag('documents', op.tripId), op.tripId + '/documents', parent),
@@ -123,7 +123,6 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
 
   return {
     createRoot: () => folder(config.rootName, tags('archive'), 'archive'),
-    provision: op => structures(op, false),
     async sharedFolders() {
       const trip = sharedFolder.appProperties.trip;
       const documents = await folder('Documenti', fileTag('documents', trip), trip + '/documents', sharedFolder.id, false);
@@ -180,7 +179,7 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
       return op;
     },
     async push(op, progress = () => {}) {
-      const folders = await structures(op, true);
+      const folders = await structures(op);
       const events = [];
       for (const event of op.events) {
         let next = event;

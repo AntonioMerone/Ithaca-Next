@@ -227,16 +227,12 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         const queued = await store.queued();
         publish({ step: 'Lettura del registro remoto' });
         let foldersChanged;
+        let pullError;
         try { foldersChanged = await pull(drive, remote, binding, signal, guestIds); }
         catch (error) {
-          if (error.status === 403) {
-            for (const item of queued) {
-              await keepSelection();
-              const op = await store.operation(item.id);
-              if (op.events.some(event => event.store === 'trips' && !event.before && event.after)) await remote.provision(op);
-            }
-          }
-          throw error;
+          if (signal.aborted || error.status !== 403) throw error;
+          // A denied change feed can coexist with write access to this archive.
+          pullError = error;
         }
         const failedTrips = new Set();
         let uploadError;
@@ -264,6 +260,11 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
           } finally {
             if (status.uploading) publish({ uploading: undefined });
           }
+        }
+        if (pullError) {
+          if (uploadError) throw uploadError;
+          publish({ step: 'Lettura del registro remoto' });
+          throw pullError;
         }
         if (layoutKey !== scope || manual || foldersChanged) {
           publish({ step: 'Verifica della struttura Documenti' });
