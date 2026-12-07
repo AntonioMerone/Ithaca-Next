@@ -22,7 +22,8 @@ function label(status, tripId) {
   if (status.mode === 'local') return 'Solo memoria locale';
   if (tripId && status.assignments[tripId] && status.assignments[tripId] !== status.binding?.account.id) return 'Viaggio associato a un altro account Google';
   if (!status.online) return 'Offline · modifiche salvate sul dispositivo';
-  if (!status.authorized || !status.binding?.enabled) return 'Ricollega Google Drive';
+  if (!status.authorized) return 'Ricollega Google Drive';
+  if (!status.binding?.enabled) return 'Verifica accesso a Google Drive';
   if (status.phase === 'sync') return 'Salvataggio in corso';
   if (status.error) return 'Errore di sincronizzazione';
   const inArchive = row => tripId ? row.tripId === tripId : status.assignments[row.tripId] === status.binding.account.id;
@@ -44,6 +45,13 @@ export function driveIndicator(ctx, tripId) {
     if (link.dataset.symbol !== symbol) { link.replaceChildren(icon(symbol, 19)); link.dataset.symbol = symbol; }
   }));
   return link;
+}
+
+export function driveReconnect(ctx) {
+  const notice = el('p', { role: 'status', hidden: true },
+    nav('Ricollega Google Drive', place, { class: 'button primary', icon: 'warning' }));
+  ctx.cleanup(ctx.sync.subscribe(status => { notice.hidden = !status.reconnectRequired; }));
+  return notice;
 }
 
 function valueText(value) {
@@ -106,7 +114,7 @@ export function driveSettings(ctx) {
       .finally(() => { preparing = false; if (ctx.active()) draw(); });
   }
   function authenticate(switchAccount = false) {
-    if (identityReady) return run(async () => {
+    if (identityReady || (!switchAccount && sync.current.authorized)) return run(async () => {
       if (await sync.connect({ switchAccount }) && !sync.current.binding && sync.current.roots?.length === 1) {
         const [root] = sync.current.roots;
         await sync.preview(root.id, root.resourceKey);
@@ -141,7 +149,8 @@ export function driveSettings(ctx) {
     const missingHere = binding ? status.documents.filter(doc => status.assignments[doc.trip.id] === binding.account.id)
       .reduce((sum, doc) => sum + (doc.missing ?? 0), 0) : 0;
     connection.replaceChildren(
-      el('p', { role: 'status' }, remote && !binding ? (authorized ? 'Account autorizzato · archivio non ancora associato' : 'Google Drive scollegato') : label(status)),
+      el('p', { role: 'status' }, remote && !binding && !status.reconnectRequired ?
+        (authorized ? 'Account autorizzato · archivio non ancora associato' : 'Google Drive scollegato') : label(status)),
       (binding?.account || status.selectedAccount) ? muted((binding?.account ?? status.selectedAccount).email) : '',
       remote && binding?.last ? muted('Ultima sincronizzazione riuscita · ' + new Date(binding.last).toLocaleString('it-IT')) : '',
       status.downloading ? muted('Download di un allegato in corso…') : '',
@@ -150,8 +159,9 @@ export function driveSettings(ctx) {
     chooserMode.value = mode;
     chooserMode.disabled = disabled;
     controls.replaceChildren(toolbar(
-      (!authorized || binding && !binding.enabled) && action(binding ? 'Ricollega Google Drive' : 'Collega Google Drive', () => authenticate(),
-        { class: 'primary', disabled: disabled || !online || preparing, icon: 'cloud' }),
+      (!authorized || binding && !binding.enabled) && action(authorized ? 'Verifica accesso a Google Drive' :
+        status.reconnectRequired ? 'Ricollega Google Drive' : 'Collega Google Drive', () => authenticate(),
+        { class: 'primary', disabled: disabled || !online || (!authorized && preparing), icon: 'cloud' }),
       (binding || status.selectedAccount) && action('Cambia account', () => authenticate(true), { disabled: disabled || !online || preparing }),
       remote && binding?.enabled && authorized && action(shownError ? 'Riprova' : 'Sincronizza adesso', () => run(() => sync.sync()), { class: 'primary', disabled: disabled || !online }),
       remote && !authorized && action('Continua in locale', () => run(async () => {

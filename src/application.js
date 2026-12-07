@@ -12,7 +12,7 @@ import { search } from './views/search.js';
 import { settings, suggestions, backups } from './views/settings.js';
 import { setupPwa } from './pwa.js';
 import { createSyncEngine } from './sync/engine.js';
-import { driveSettings, driveIndicator } from './views/drive.js';
+import { driveSettings, driveIndicator, driveReconnect } from './views/drive.js';
 import { invitationView } from './views/invites.js';
 
 const main = document.querySelector('#main');
@@ -241,6 +241,7 @@ function render(focus = true) {
     !homePage && el('div', { class: 'header-brand' }, brand), el('div', { class: 'header-actions' }, right)));
   main.classList.toggle('has-tabs', tab);
   main.replaceChildren(view[1]);
+  if (route.path !== '/settings/drive') main.prepend(driveReconnect(ctx));
   navigation.replaceChildren(...(tab ? [el('nav', { class: 'tabs', 'aria-label': 'Navigazione viaggio' },
     el('div', { class: 'tabs-inner' }, [['', 'Riepilogo', 'compass'], ...sections].map(([key, text, symbol]) =>
       nav(el('span', {}, text), tripPath(trip.id, key), { class: 'tab', icon: symbol, iconSize: 20, current: key === section, tab: true }))))] : []));

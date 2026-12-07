@@ -90,9 +90,9 @@ function documentStatus(id, status) {
   if (!file.pending && file.confirmed) return { text: file.local ? 'Sincronizzato · disponibile offline' : 'Sincronizzato · da scaricare' };
   if (!file.pending || status.mode === 'local') return { text: file.local ? 'Salvato sul dispositivo' : '' };
   if (!status.online) return { text: 'Salvato sul dispositivo · in attesa di sincronizzazione' };
-  if (!status.authorized || status.selectedAccount?.id !== file.account || (!file.guest && !status.binding?.enabled)) {
-    return { text: 'In attesa di sincronizzazione · Ricollega Google Drive' };
-  }
+  if (!status.authorized) return { text: 'In attesa di sincronizzazione · Ricollega Google Drive' };
+  if (status.selectedAccount?.id !== file.account) return { text: 'Viaggio associato a un altro account Google' };
+  if (!file.guest && !status.binding?.enabled) return { text: 'In attesa di sincronizzazione · Verifica accesso a Google Drive' };
   return file.failed ? { text: 'Trasferimento non riuscito — Riprova', retry: true } : { text: 'In attesa di sincronizzazione' };
 }
 
