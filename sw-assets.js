@@ -1,5 +1,5 @@
 // Generato da npm run precache.
-self.ITHACA_BUILD = "a5c7aeae23272b4a4278";
+self.ITHACA_BUILD = "eb10cc04797970e4f666";
 self.ITHACA_FILES = [
   "./assets/app.css",
   "./assets/apple-touch-icon.png",

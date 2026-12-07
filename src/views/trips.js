@@ -285,9 +285,21 @@ export function summary(ctx, notes) {
   };
   const dateCard = (label, date) => el('span', { class: 'date-column' }, el('span', { class: 'eyebrow' }, label),
     el('strong', {}, date ? date.slice(-2).replace(/^0/, '') : 'Da definire'), date && el('span', {}, fullDate(date)));
+  const offline = ctx.data.files.length && action('Rendi disponibile offline', () => ctx.run(async () => {
+    const downloaded = await ctx.sync.downloadTrip(trip.id);
+    ctx.toast(downloaded ? countLabel(downloaded, 'documento scaricato', 'documenti scaricati') + ' per l’uso offline.' :
+      'Tutti i documenti del viaggio sono disponibili offline.');
+  }), { icon: 'download' });
+  if (offline) ctx.cleanup(ctx.sync.subscribe(status => {
+    const job = status.offlineTrip;
+    offline.disabled = Boolean(job);
+    offline.lastChild.textContent = job?.id === trip.id ? 'Scaricamento' + (job.total ? ' ' + job.saved + '/' + job.total : '…') :
+      'Rendi disponibile offline';
+  }));
   return ['Riepilogo', el('div', { class: 'stack summary' },
     tripHero(ctx, trip),
-    ctx.sync.canShare(trip.id) && toolbar(action('Condividi viaggio', () => shareTrip(ctx, trip), { icon: 'share' })),
+    (ctx.sync.canShare(trip.id) || offline) && toolbar(
+      ctx.sync.canShare(trip.id) && action('Condividi viaggio', () => shareTrip(ctx, trip), { icon: 'share' }), offline),
     ctx.sync.guest(trip.id) && muted(ctx.sync.current.guestErrors[trip.id] ??
       (ctx.sync.guest(trip.id).legacy ? 'Chiedi al proprietario il nuovo link Google Drive per sincronizzare il viaggio.' : 'Viaggio condiviso')),
     nav([dateCard('Partenza', trip.startDate), dateCard('Ritorno', trip.endDate),

@@ -71,7 +71,7 @@ export function uploadDialog(ctx, itemId = '') {
   target.addEventListener('change', () => { label.hidden = Boolean(target.value); });
   const box = dialog(itemId ? 'Aggiungi allegati' : 'Aggiungi documenti', form(async data => {
     try {
-      const prepared = await prepareFiles([...picking.files]);
+      const prepared = await prepareFiles([...picking.files], { hash: false });
       requireValue(prepared.length, 'Seleziona almeno un file.');
       await ctx.repo.addFiles(ctx.trip.id, optional(data.get('item')), prepared, optional(data.get('label')));
       box.close();
@@ -81,6 +81,14 @@ export function uploadDialog(ctx, itemId = '') {
     } catch (error) { throw ctx.formError(error); }
   }, field('File', picking, 'Qualsiasi tipo di file. Lo spazio disponibile dipende dal dispositivo.'), picked,
   field('Informazione collegata', target), label, submit('Salva file')));
+}
+
+function fileSyncLabel(file, status) {
+  if (!file) return '';
+  if (file.confirmed) return file.local ? 'Sincronizzato · disponibile offline' : 'Sincronizzato · da scaricare';
+  if (!status.online) return 'Offline · salvato sul dispositivo';
+  if (!status.authorized) return 'Ricollega Google Drive';
+  return status.error ? 'Errore di sincronizzazione' : 'Salvataggio in corso';
 }
 
 export function fileRow(ctx, file, { controls = false } = {}) {
@@ -94,13 +102,8 @@ export function fileRow(ctx, file, { controls = false } = {}) {
     ]) : null
   });
   if (ctx.sync.shared(file.tripId)) {
-    const status = el('small', { class: 'muted' });
+    const status = el('small', { class: 'muted', 'data-file-status': file.id }, fileSyncLabel(ctx.sync.current.fileStates[file.id], ctx.sync.current));
     row.querySelector('.row-copy')?.append(status);
-    Promise.all([ctx.repo.getBlob(file.id), ctx.repo.sync.asset(file.id)]).then(([blob, asset]) => {
-      if (!ctx.active()) return;
-      status.textContent = asset ? (blob ? 'Disponibile offline · confermato su Drive' : 'Confermato su Drive · da scaricare')
-        : 'Disponibile offline · in attesa di caricamento';
-    }).catch(() => { status.textContent = 'Stato documento non disponibile'; });
   }
   return row;
 }
@@ -128,6 +131,18 @@ export function documents(ctx, item = null) {
   }
   search.addEventListener('input', () => { ctx.query({ q: search.value }); populate(); });
   populate();
+  let lastStates;
+  let lastConnection;
+  ctx.cleanup(ctx.sync.subscribe(status => {
+    const connection = [status.online, status.authorized, status.error].join('/');
+    if (lastStates === status.fileStates && connection === lastConnection) return;
+    lastStates = status.fileStates;
+    lastConnection = connection;
+    for (const element of rows.querySelectorAll('[data-file-status]')) {
+      const label = fileSyncLabel(status.fileStates[element.dataset.fileStatus], status);
+      if (element.textContent !== label) element.textContent = label;
+    }
+  }));
   return [heading, el('div', { class: 'stack' }, title(heading, join(item?.title ?? ctx.trip.name, countLabel(docs.length, 'documento', 'documenti'))),
     search, chips('Tipo di documento', [['all', 'Tutti'], ['pdf', 'PDF'], ['images', 'Immagini']], filter, value => { ctx.query({ filter: value }); ctx.redraw(); }),
     rows, toolbar(action(item ? 'Aggiungi allegati' : 'Aggiungi documenti', () => uploadDialog(ctx, item?.id), { class: 'primary', icon: 'plus' })))];

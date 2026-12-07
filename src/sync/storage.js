@@ -298,17 +298,20 @@ export function createSyncStorage(transact, stores, changed) {
     async stats() {
       return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
         const binding = await state(t);
-        const [queue, conflicts, assets, trips, imports, states, files, covers] = await Promise.all([
+        const [queue, conflicts, assets, trips, imports, states, files, covers, blobKeys] = await Promise.all([
           t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState'),
-          t.all('files'), t.all('covers')
+          t.all('files'), t.all('covers'), t.keys('blobs')
         ]);
         const confirmed = new Set(assets.map(asset => asset.id));
+        const localFiles = new Set(blobKeys);
+        const fileStates = Object.create(null);
         const inTrip = new Map(trips.map(trip => [trip.id, { trip, local: 0, confirmed: 0, pending: 0, missing: 0 }]));
         const missing = [];
         for (const row of files) {
           const doc = inTrip.get(row.tripId);
           if (!doc) continue;
-          const local = await t.has('blobs', row.id);
+          const local = localFiles.has(row.id);
+          fileStates[row.id] = { local, confirmed: confirmed.has(row.id) };
           if (local) doc.local++;
           if (confirmed.has(row.id)) {
             doc.confirmed++;
@@ -316,7 +319,7 @@ export function createSyncStorage(transact, stores, changed) {
           }
           else if (local && !imports?.value.includes(row.tripId)) doc.pending++;
         }
-        for (const cover of covers) if (confirmed.has(cover.id) && !await t.has('blobs', cover.id)) {
+        for (const cover of covers) if (confirmed.has(cover.id) && !localFiles.has(cover.id)) {
           missing.push(cover.id);
           const doc = inTrip.get(cover.tripId);
           if (doc) doc.missing++;
@@ -329,7 +332,9 @@ export function createSyncStorage(transact, stores, changed) {
         const assignments = Object.fromEntries(states.filter(row => row.id.startsWith('drive-trip/')).map(row => [row.id.slice(11), row.value]));
         const waiting = states.filter(row => row.id.startsWith('waiting/') && assignments[row.id.slice(8)] === binding?.account.id)
           .reduce((sum, row) => sum + row.value, 0);
-        return { binding, queue, conflicts, missing, trips, documents, assignments, imports: imports?.value ?? [], waiting };
+        const missingIds = new Set(missing);
+        return { binding, queue, conflicts, missing, trips, documents, assignments, fileStates,
+          uncached: assets.filter(asset => !asset.localOnly && missingIds.has(asset.id)), imports: imports?.value ?? [], waiting };
       });
     },
     async acceptImports() {
@@ -368,6 +373,16 @@ export function createSyncStorage(transact, stores, changed) {
     }),
     link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
     saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
+    saveUploadSession: (id, session) => transact(['syncLinks'], 'readwrite', t => session ?
+      t.put('syncLinks', { id, session }) : t.remove('syncLinks', id)),
+    missingDocuments: tripId => read(['files', 'blobs'], async t => {
+      const local = new Set(await t.keys('blobs'));
+      return (await t.by('files', 'tripId', tripId)).filter(file => !local.has(file.id));
+    }),
+    uncachedFor: tripId => read(['syncAssets', 'blobs'], async t => {
+      const local = new Set(await t.keys('blobs'));
+      return (await t.all('syncAssets')).filter(asset => asset.tripId === tripId && !asset.localOnly && !local.has(asset.id));
+    }),
     async receive(op, queueAck = false, account) {
       validateOperation(op, { remote: true });
       const applied = await write(async t => {
@@ -401,7 +416,12 @@ export function createSyncStorage(transact, stores, changed) {
       return applied;
     },
     asset: id => read(['syncAssets'], t => t.get('syncAssets', id)),
-    media: (opId, id) => read(['syncMedia', 'blobs'], async t => (await t.get('syncMedia', uploadMark(opId, id)) ?? await t.get('blobs', id))?.blob),
+    media: (opId, id) => read(['syncMedia', 'blobs'], async t => await t.get('syncMedia', uploadMark(opId, id)) ?? await t.get('blobs', id)),
+    saveMediaDigest: (opId, id, sha256) => transact(['syncMedia'], 'readwrite', async t => {
+      const key = uploadMark(opId, id);
+      const captured = await t.get('syncMedia', key);
+      if (captured) await t.put('syncMedia', { ...captured, sha256 });
+    }),
     async saveDownload(id, asset, blob) {
       await write(async t => {
         const current = await t.get('syncAssets', id);

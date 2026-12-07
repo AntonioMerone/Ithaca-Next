@@ -41,7 +41,7 @@ export async function verifySharedFolder(drive, id) {
   return folder;
 }
 
-export function createArchive(drive, storage, root, account, sharedFolder) {
+export function createArchive(drive, storage, root, account, sharedFolder, signal) {
   const scope = root ? { archive: root } : {};
   const cachedFolders = new Map();
   if (sharedFolder) cachedFolders.set(sharedFolder.appProperties.trip, sharedFolder);
@@ -54,23 +54,36 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
     await storage.saveLink(cacheKey(key), id);
     return id;
   }
+  function upload(metadata, blob, progress) {
+    const key = cacheKey('upload/' + metadata.id);
+    return drive.upload(metadata, blob, progress, {
+      load: async () => (await storage.link(key))?.session,
+      save: session => storage.saveUploadSession(key, session)
+    });
+  }
   async function folder(name, appProperties, key, parent, rename = true) {
     let remote = cachedFolders.get(key);
     if (!remote) {
-      const search = query(appProperties) + ' and mimeType=' + quote(folderMime) + (parent ? ' and ' + inFolder(parent) : '');
-      const matches = await drive.list(search);
-      requireValue(matches.length <= 1, 'Più cartelle Drive corrispondono allo stesso archivio o viaggio. Apri Drive e verifica le cartelle prima di riprovare.');
       const saved = await storage.link(cacheKey(key));
-      remote = matches[0];
-      if (saved?.confirmed) {
-        requireValue(!remote || remote.id === saved.remoteId, 'È comparsa una cartella diversa da quella associata al viaggio.');
-        remote ??= await drive.get(saved.remoteId);
+      if (saved?.confirmed && !sharedFolder) {
+        remote = await drive.get(saved.remoteId);
         requireValue(marked(remote, appProperties) && remote.mimeType === folderMime && (!parent || remote.parents?.includes(parent)),
           'Una cartella Drive associata è stata spostata o non è accessibile. Controlla il cestino e i permessi.');
+      } else {
+        const search = query(appProperties) + ' and mimeType=' + quote(folderMime) + (parent ? ' and ' + inFolder(parent) : '');
+        const matches = await drive.list(search);
+        requireValue(matches.length <= 1, 'Più cartelle Drive corrispondono allo stesso archivio o viaggio. Apri Drive e verifica le cartelle prima di riprovare.');
+        remote = matches[0];
+        if (saved?.confirmed) {
+          requireValue(!remote || remote.id === saved.remoteId, 'La cartella del viaggio condiviso non corrisponde più.');
+          remote ??= await drive.get(saved.remoteId);
+          requireValue(marked(remote, appProperties) && remote.mimeType === folderMime && remote.parents?.includes(parent),
+            'La cartella del viaggio condiviso non è accessibile.');
+        }
+        requireValue(!sharedFolder || remote, 'La cartella ' + name + ' non è accessibile. Aprila in Drive e autorizzala con Google Picker, se disponibile.');
+        if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
+        if (!saved?.confirmed) await storage.saveLink(cacheKey(key), remote.id, true);
       }
-      requireValue(!sharedFolder || remote, 'La cartella ' + name + ' non è accessibile. Aprila in Drive e autorizzala con Google Picker, se disponibile.');
-      if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
-      await storage.saveLink(cacheKey(key), remote.id, true);
     }
     if (parent && rename && remote.name !== name) remote = await drive.rename(remote.id, name);
     cachedFolders.set(key, remote);
@@ -104,19 +117,19 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
 
   async function verifyBytes(file, size, sha) {
     requireValue(file.size != null && Number(file.size) === size, 'Dimensione dell’allegato Drive non corrispondente.');
-    const checked = file.sha256Checksum || await digestBlob(await drive.download(file.id, size));
+    const checked = file.sha256Checksum || await digestBlob(await drive.download(file.id, size), signal);
     requireValue(checked === sha, 'L’impronta dell’allegato Drive non corrisponde.');
   }
 
   return {
     createRoot: () => folder(config.rootName, tags('archive'), 'archive'),
+    provision: op => structures(op, false),
     async sharedFolders() {
       const trip = sharedFolder.appProperties.trip;
       const documents = await folder('Documenti', fileTag('documents', trip), trip + '/documents', sharedFolder.id, false);
       const operations = await folder('_sync', fileTag('operations', trip), trip + '/operations', sharedFolder.id, false);
       return { documents, operations };
     },
-    provision: op => structures(op, false),
     async reconcileFolders({ migrateAgain = false } = {}) {
       const trips = await drive.list(query(tags('trip', scope)) + ' and ' + inFolder(root) + ' and mimeType=' + quote(folderMime),
         { includePermissions: true });
@@ -174,11 +187,13 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
         if (event.after && ['files', 'covers'].includes(event.store) && !event.asset) {
           const row = event.after;
           let descriptor = await storage.asset(event.id);
-          const blob = await storage.media(op.id, event.id);
+          const media = await storage.media(op.id, event.id);
+          const blob = media?.blob;
           if (blob || !descriptor) {
-            requireValue(blob && blob.size === row.size && blob.type === row.mime, 'Il contenuto originale di un allegato in attesa non è disponibile.');
-            const sha = await digestBlob(blob);
+            requireValue(blob && blob.size === row.size, 'Il contenuto originale di un allegato in attesa non è disponibile.');
+            const sha = media.sha256 ?? row.sha256 ?? await digestBlob(blob, signal);
             requireValue(!row.sha256 || row.sha256 === sha, 'Impronta del documento locale non corrispondente.');
+            if (!media.sha256 && !row.sha256) await storage.saveMediaDigest(op.id, event.id, sha);
             if (descriptor?.sha !== sha) {
               const parent = folders.documents;
               const appProperties = fileTag('asset', op.tripId, { logical: row.id, sha });
@@ -187,7 +202,7 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
               const name = row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1];
               progress(row, 0, row.size);
               const file = existing.length ? await moveAsset(existing[0], cachedFolders.get(op.tripId), parent) :
-                await drive.upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
+                await upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
                   parents: [parent], appProperties }, blob, (sent, total) => progress(row, sent, total));
               requireValue(file.mimeType === driveMime(row.mime), 'Il tipo dell’allegato su Drive non corrisponde.');
               await verifyBytes(file, row.size, sha);
@@ -195,14 +210,15 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
             }
           }
           const { remoteId, sha, size, mime } = descriptor;
-          next = { ...event, asset: { remoteId, sha, size, mime } };
+          next = { ...event, after: event.store === 'files' && !row.sha256 ? { ...row, sha256: sha } : row,
+            asset: { remoteId, sha, size, mime } };
         }
         events.push(next);
       }
       const uploaded = validateOperation({ ...op, events }, { remote: true });
       const blob = json(uploaded);
       requireValue(blob.size <= config.maxOperationBytes, 'L’operazione contiene troppi dati testuali per il protocollo Drive. I dati locali restano disponibili.');
-      await drive.upload({ id: await plannedId('op/' + op.id), name: op.id + '.json', mimeType: 'application/json',
+      await upload({ id: await plannedId('op/' + op.id), name: op.id + '.json', mimeType: 'application/json',
         parents: [folders.operations], appProperties: fileTag('operation', op.tripId, { logical: op.id }) }, blob);
       return uploaded;
     },
@@ -217,7 +233,7 @@ export function createArchive(drive, storage, root, account, sharedFolder) {
       requireValue(marked(file, fileTag('asset', asset.tripId, { logical: asset.id, sha: asset.sha })) &&
         file.mimeType === driveMime(asset.mime) && file.size != null && Number(file.size) === asset.size, 'I metadati dell’allegato Drive non corrispondono.');
       const bytes = await drive.download(file.id, asset.size);
-      requireValue(bytes.size === asset.size && await digestBlob(bytes) === asset.sha, 'L’impronta dell’allegato Drive non corrisponde.');
+      requireValue(bytes.size === asset.size && await digestBlob(bytes, signal) === asset.sha, 'L’impronta dell’allegato Drive non corrisponde.');
       return bytes.slice(0, bytes.size, asset.mime);
     }
   };

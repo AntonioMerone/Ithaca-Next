@@ -9,27 +9,29 @@ export async function assertStorage(size) {
   }
 }
 
-export async function prepareFiles(files) {
+export async function prepareFiles(files, { hash = true } = {}) {
   await assertStorage(files.reduce((sum, file) => sum + file.size, 0));
   const prepared = [];
   for (const file of files) {
     const mime = validMime(file.type) ? file.type : binaryMime;
     const blob = file.slice(0, file.size, mime);
-    prepared.push({ name: file.name, mime, blob, sha256: await digestBlob(blob) });
+    prepared.push({ name: file.name, mime, blob, ...(hash && { sha256: await digestBlob(blob) }) });
   }
   return prepared;
 }
 
-export async function digestBlob(blob) {
+export async function digestBlob(blob, signal) {
   const { fingerprint, fingerprintHex } = await import('./zip-write.js');
   const hash = fingerprint();
   const block = 1024 * 1024;
   for (let offset = 0; offset < blob.size; offset += block) {
+    signal?.throwIfAborted();
     const size = Math.min(block, blob.size - offset);
     const bytes = new Uint8Array(await blob.slice(offset, offset + size).arrayBuffer());
     requireValue(bytes.length === size, 'Lettura incompleta del file originale.');
     hash.update(bytes);
   }
+  signal?.throwIfAborted();
   return fingerprintHex(hash);
 }
 

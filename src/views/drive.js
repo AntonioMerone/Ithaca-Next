@@ -12,25 +12,23 @@ function label(status, tripId) {
   const guest = status.guests.find(entry => entry.trip === tripId);
   if (guest) {
     if (guest.legacy) return 'Serve un nuovo invito Drive';
-    if (!status.authorized || status.selectedAccount?.id !== guest.accountId) return 'Collega l’account Google del viaggio';
     if (!status.online) return 'Offline · modifiche salvate sul dispositivo';
-    if (status.guestErrors[tripId]) return 'Sincronizzazione del viaggio da verificare';
+    if (!status.authorized || status.selectedAccount?.id !== guest.accountId) return 'Ricollega Google Drive';
+    if (status.guestErrors[tripId]) return 'Errore di sincronizzazione';
     if (status.conflicts.some(row => row.tripId === tripId)) return 'Modifiche da riconciliare';
-    if (status.queue.some(row => row.tripId === tripId)) return 'Modifiche in attesa';
-    return 'Viaggio condiviso';
+    if (status.phase === 'sync' || status.queue.some(row => row.tripId === tripId)) return 'Salvataggio in corso';
+    return 'Sincronizzato';
   }
   if (status.mode === 'local') return 'Solo memoria locale';
   if (tripId && status.assignments[tripId] && status.assignments[tripId] !== status.binding?.account.id) return 'Viaggio associato a un altro account Google';
-  if (!status.binding?.enabled) return 'Sincronizzazione disattivata';
   if (!status.online) return 'Offline · modifiche salvate sul dispositivo';
-  if (!status.authorized) return 'Ricollega Google Drive';
-  if (status.phase === 'sync') return 'Sincronizzazione in corso';
-  if (status.error) return 'Google Drive · verifica necessaria';
+  if (!status.authorized || !status.binding?.enabled) return 'Ricollega Google Drive';
+  if (status.phase === 'sync') return 'Salvataggio in corso';
+  if (status.error) return 'Errore di sincronizzazione';
   const inArchive = row => tripId ? row.tripId === tripId : status.assignments[row.tripId] === status.binding.account.id;
   if (status.conflicts.some(inArchive)) return 'Modifiche da riconciliare';
-  if (status.queue.some(inArchive)) return 'Modifiche in attesa';
-  if (status.binding.dataLast) return 'Informazioni sincronizzate';
-  return 'Prima sincronizzazione in attesa';
+  if (status.queue.some(inArchive) || !status.binding.dataLast) return 'Salvataggio in corso';
+  return 'Sincronizzato';
 }
 
 export function driveIndicator(ctx, tripId) {
@@ -41,8 +39,8 @@ export function driveIndicator(ctx, tripId) {
     const text = label(status, tripId);
     link.title = text;
     link.setAttribute('aria-label', text);
-    const symbol = text === 'Informazioni sincronizzate' ? 'cloudCheck' : status.phase === 'sync' ? 'refresh'
-      : status.error || text === 'Modifiche da riconciliare' ? 'warning' : !status.online || text === 'Modifiche in attesa' ? 'clock' : 'cloud';
+    const symbol = text === 'Sincronizzato' ? 'cloudCheck' : status.phase === 'sync' ? 'refresh'
+      : status.error || text === 'Modifiche da riconciliare' ? 'warning' : !status.online || text === 'Salvataggio in corso' ? 'clock' : 'cloud';
     if (link.dataset.symbol !== symbol) { link.replaceChildren(icon(symbol, 19)); link.dataset.symbol = symbol; }
   }));
   return link;
@@ -146,14 +144,8 @@ export function driveSettings(ctx) {
       el('p', { role: 'status' }, remote && !binding ? (authorized ? 'Account autorizzato · archivio non ancora associato' : 'Google Drive scollegato') : label(status)),
       (binding?.account || status.selectedAccount) ? muted((binding?.account ?? status.selectedAccount).email) : '',
       remote && binding?.last ? muted('Ultima sincronizzazione riuscita · ' + new Date(binding.last).toLocaleString('it-IT')) : '',
-      binding?.dataLast && (!binding.last || binding.last < binding.dataLast) ? muted('Ultimo scambio di informazioni · ' + new Date(binding.dataLast).toLocaleString('it-IT')) : '',
-      binding ? muted(countLabel(pendingHere, 'modifica in attesa', 'modifiche in attesa') + ' · ' + countLabel(missingHere, 'allegato da scaricare', 'allegati da scaricare')) : '',
-      status.uploading ? muted('Upload in corso · ' + status.uploading.name + ' · ' + status.uploading.percent + ' %') :
-        phase === 'sync' && status.step ? muted(status.step) : '',
       status.downloading ? muted('Download di un allegato in corso…') : '',
-      storageQuota?.limit ? muted('Spazio Drive disponibile · ' + humanSize(Math.max(0, Number(storageQuota.limit) - Number(storageQuota.usage || 0)))) : '',
-      shownError ? el('p', { role: 'alert', class: 'file-warning' }, shownError) : '',
-      status.diagnostic ? muted(status.diagnostic) : '');
+      shownError ? el('p', { role: 'alert', class: 'file-warning' }, shownError) : '');
     const disabled = working || Boolean(phase);
     chooserMode.value = mode;
     chooserMode.disabled = disabled;
@@ -161,7 +153,7 @@ export function driveSettings(ctx) {
       (!authorized || binding && !binding.enabled) && action(binding ? 'Ricollega Google Drive' : 'Collega Google Drive', () => authenticate(),
         { class: 'primary', disabled: disabled || !online || preparing, icon: 'cloud' }),
       (binding || status.selectedAccount) && action('Cambia account', () => authenticate(true), { disabled: disabled || !online || preparing }),
-      remote && binding?.enabled && authorized && action('Sincronizza adesso', () => run(() => sync.sync()), { class: 'primary', disabled: disabled || !online }),
+      remote && binding?.enabled && authorized && action(shownError ? 'Riprova' : 'Sincronizza adesso', () => run(() => sync.sync()), { class: 'primary', disabled: disabled || !online }),
       remote && !authorized && action('Continua in locale', () => run(async () => {
         await sync.setMode('local');
         ctx.go('/', { replace: true, reset: true });
@@ -183,7 +175,12 @@ export function driveSettings(ctx) {
       remote && binding && check('Download automatico dei documenti', 'sync-download', binding.downloads, event => run(() => sync.settings({ downloads: event.target.checked }))),
       remote && authorized && action('Scollega Google Drive', () => run(() => sync.disconnect()), { disabled })
     ].filter(Boolean);
-    advancedControls.replaceChildren();
+    advancedControls.replaceChildren(...[
+      binding && muted(countLabel(pendingHere, 'modifica in attesa', 'modifiche in attesa') + ' · ' + countLabel(missingHere, 'allegato da scaricare', 'allegati da scaricare')),
+      status.uploading ? muted('Upload in corso · ' + status.uploading.name + ' · ' + status.uploading.percent + ' %') : status.step && muted(status.step),
+      storageQuota?.limit && muted('Spazio Drive disponibile · ' + humanSize(Math.max(0, Number(storageQuota.limit) - Number(storageQuota.usage || 0)))),
+      status.diagnostic && muted(status.diagnostic)
+    ].filter(Boolean));
     personalControls.replaceChildren(...options);
     if (tripFolders.parentNode !== personalTrips) personalTrips.append(tripFolders);
     tripFolders.replaceChildren();

@@ -215,7 +215,7 @@ export function itemEditor(ctx, original) {
       validateRecord('items', saved);
       if (!await checkCostChange(original?.cost, saved.cost)) return;
       if (note && !await confirmAction('Trasformare l’appunto?', 'Dopo il salvataggio troverai il testo nella nuova informazione.', 'Trasforma appunto', false)) return;
-      const prepared = await prepareFiles([...files.files]);
+      const prepared = await prepareFiles([...files.files], { hash: false });
       await ctx.repo.saveItem(saved, { creating: !original, files: prepared, noteId: note?.id, noteRevision: note?.revision ?? 0, category: newCategory, base: original });
       await ctx.saved(note ? 'Appunto trasformato.' : 'Informazione salvata.', tripPath(trip.id, 'notes'), original ? infoUrl(trip.id, original.id) : null);
     } catch (error) { throw ctx.formError(error); }

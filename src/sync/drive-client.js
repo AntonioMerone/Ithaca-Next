@@ -51,9 +51,14 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     const referenced = new Set([resource?.id, target.pathname.split('/')[4], ...(json?.parents ?? []), query?.addParents, query?.removeParents]);
     for (const match of (query?.q ?? '').matchAll(/'([A-Za-z0-9_-]+)' in parents/g)) referenced.add(match[1]);
     const resourceKeys = [...referenced].filter(id => keys.has(id)).map(id => id + '/' + keys.get(id)).join(',');
+    signal?.throwIfAborted();
+    const uploadController = resume || query?.uploadType === 'resumable' ? new AbortController() : null;
+    const cancelUpload = () => uploadController.abort(signal.reason);
+    const deadline = uploadController && setTimeout(() => uploadController.abort(), 60_000);
+    if (uploadController) signal?.addEventListener('abort', cancelUpload, { once: true });
     let response;
     try {
-      response = await transport(target, { method, signal, cache: 'no-store', credentials: 'omit',
+      response = await transport(target, { method, signal: uploadController?.signal ?? signal, cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', redirect: 'error',
         headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(resourceKeys ? { 'X-Goog-Drive-Resource-Keys': resourceKeys } : {}),
@@ -63,6 +68,11 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
       throw new DriveError(0, '', 0, request);
+    } finally {
+      if (uploadController) {
+        clearTimeout(deadline);
+        signal?.removeEventListener('abort', cancelUpload);
+      }
     }
     if (resume && response.ok && response.headers.get('X-HTTP-Status-Code-Override') === '308') {
       return new Response(null, { status: 308, headers: response.headers });
@@ -124,14 +134,20 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     if (!Number.isSafeInteger(byte) || byte < 0 || byte > length) throw new Error('Intervallo di upload Drive non valido.');
     return byte;
   }
-  async function upload(metadata, blob, progress = () => {}) {
+  async function upload(metadata, blob, progress = () => {}, checkpoint) {
     const old = await confirmed(metadata.id);
     const check = file => {
       const verified = verify(file, metadata);
       if (Number(verified.size) !== blob.size) throw new Error('Dimensione del file Drive non corrispondente.');
       return verified;
     };
-    if (old) return check(old);
+    async function finish(file) {
+      const verified = check(file);
+      if (checkpoint && blob.size) await checkpoint.save(null);
+      progress(blob.size, blob.size);
+      return verified;
+    }
+    if (old) return finish(old);
     if (!blob.size) {
       const boundary = 'ithaca-' + metadata.id;
       const body = new Blob(['--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
@@ -149,35 +165,49 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
         }
       });
     }
+    function validSession(value) {
+      try {
+        const target = new URL(value);
+        return target.origin === 'https://www.googleapis.com' && target.pathname === new URL(uploads).pathname &&
+          !target.username && !target.password && !target.hash && target.searchParams.has('upload_id');
+      } catch { return false; }
+    }
+    const saved = await checkpoint?.load();
+    let session = saved?.size === blob.size && saved.mime === metadata.mimeType && validSession(saved.uri) ? saved.uri : null;
+    if (saved && !session) await checkpoint.save(null);
+    const probe = () => retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308], resume: true }));
     for (let sessionAttempt = 0; sessionAttempt < options.attempts; sessionAttempt++) {
-      let session;
       let offset = 0;
       let stalled = 0;
       try {
-        const init = await retry(() => send(uploads, { query: { uploadType: 'resumable', fields: fileFields }, method: 'POST', json: metadata,
-          headers: { 'X-Upload-Content-Type': metadata.mimeType, 'X-Upload-Content-Length': String(blob.size) } }));
-        session = init.headers.get('Location');
-        if (!session) throw new Error('Google Drive non ha restituito la sessione di upload.');
-        const target = url(session);
-        if (target.pathname !== new URL(uploads).pathname || !target.searchParams.has('upload_id')) {
-          throw new Error('Google Drive ha indicato una sessione di upload non valida.');
+        if (session) {
+          const current = await probe();
+          if (current.status !== 308) return await finish(await current.json());
+          offset = nextByte(current, blob.size);
+          progress(offset, blob.size);
+        } else {
+          const init = await retry(() => send(uploads, { query: { uploadType: 'resumable', fields: fileFields }, method: 'POST', json: metadata,
+            headers: { 'X-Upload-Content-Type': metadata.mimeType, 'X-Upload-Content-Length': String(blob.size) } }));
+          const location = init.headers.get('Location');
+          if (!validSession(location)) throw new Error('Google Drive non ha restituito una sessione di upload valida.');
+          session = location;
+          if (checkpoint) await checkpoint.save({ uri: session, size: blob.size, mime: metadata.mimeType });
         }
         while (offset < blob.size) {
+          signal?.throwIfAborted();
           const end = Math.min(blob.size, offset + options.chunk);
+          const bytes = await blob.slice(offset, end).arrayBuffer();
+          if (bytes.byteLength !== end - offset) throw new Error('Lettura incompleta del documento da caricare.');
           let response;
           try {
-            response = await send(session, { method: 'PUT', body: blob.slice(offset, end, metadata.mimeType),
+            response = await send(session, { method: 'PUT', body: bytes,
               headers: { 'Content-Type': metadata.mimeType, 'Content-Range': 'bytes ' + offset + '-' + (end - 1) + '/' + blob.size },
               allow: [308], resume: true });
           } catch (error) {
             if (!isRetryableDriveError(error)) throw error;
-            response = await retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308], resume: true }));
+            response = await probe();
           }
-          if (response.status !== 308) {
-            const completed = check(await response.json());
-            progress(blob.size, blob.size);
-            return completed;
-          }
+          if (response.status !== 308) return await finish(await response.json());
           const next = nextByte(response, blob.size);
           if (next <= offset && ++stalled >= options.attempts) throw new DriveError(0);
           if (next > offset) stalled = 0;
@@ -185,12 +215,17 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
           progress(offset, blob.size);
         }
         const complete = await confirmed(metadata.id);
-        if (complete) return check(complete);
+        if (complete) return await finish(complete);
         throw new DriveError(0);
       } catch (error) {
-        if (error.status !== 409 && error.status !== 404 && !isRetryableDriveError(error)) throw error;
+        const expired = error.status === 404 || error.status === 410;
+        if (error.status !== 409 && !expired && !isRetryableDriveError(error)) throw error;
+        if (expired) {
+          session = null;
+          if (checkpoint) await checkpoint.save(null);
+        }
         const complete = await confirmed(metadata.id);
-        if (complete) return check(complete);
+        if (complete) return await finish(complete);
         if (sessionAttempt + 1 === options.attempts) throw error;
         await sleep(options.retryBase * 2 ** sessionAttempt, signal);
       }

@@ -80,6 +80,7 @@ export function createRepository(db) {
       get: (name, id) => request(store(name).get(id)),
       has: async (name, id) => (await request(store(name).getKey(id))) !== undefined,
       all: name => request(store(name).getAll()),
+      keys: name => request(store(name).getAllKeys()),
       by: (name, idx, key) => request(store(name).index(idx).getAll(key)),
       add: (name, row) => request(store(name).add(row)),
       put: (name, row) => request(store(name).put(row)),

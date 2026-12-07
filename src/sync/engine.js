@@ -23,9 +23,11 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   let expiry;
   let retryAfter = 0;
   let consecutiveErrors = 0;
-  let automaticPaused = false;
+  let wakePending = false;
+  let waking;
+  let layoutKey;
   let status = { mode: 'personal', pickerConfigured, binding: null, assignments: {}, queue: [], conflicts: [], imports: [], missing: [], documents: [],
-    guests: [], ownerInvites: [], guestErrors: {}, authorized: false, phase: '', error: '', online: online() };
+    guests: [], ownerInvites: [], guestErrors: {}, fileStates: {}, authorized: false, phase: '', error: '', online: online() };
 
   const activeSession = () => access.mode === 'personal' && credential?.expires > Date.now() &&
     (!access.account || access.account.id === credential.account.id) ? credential : null;
@@ -69,7 +71,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       publish({ error: local ?? error?.message ?? 'Sincronizzazione non riuscita.' });
     }
   }
-  function archive(drive, binding, sharedFolder) { return createArchive(drive, store, binding.root, binding.account.id, sharedFolder); }
+  function archive(drive, binding, sharedFolder, signal) { return createArchive(drive, store, binding.root, binding.account.id, sharedFolder, signal); }
 
   async function pull(drive, remote, binding, signal, guestIds) {
     async function apply(file) {
@@ -85,6 +87,8 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       return since;
     }
     let token = binding.cursor ?? await scan();
+    let savedCursor = binding.cursor;
+    let foldersChanged = false;
     let recovered = false;
     for (;;) {
       let page;
@@ -97,18 +101,26 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       }
       for (const change of page.changes ?? []) {
         if (!change.removed && change.file && remote.isOperation(change.file)) await apply(change.file);
+        const properties = change.file?.appProperties;
+        if (properties?.archive === binding.root && ['trip', 'documents', 'images'].includes(properties.kind)) foldersChanged = true;
       }
       signal.throwIfAborted();
       const next = page.nextPageToken ?? page.newStartPageToken;
       requireValue(typeof next === 'string' && next, 'Google Drive non ha restituito un cursore valido.');
-      await store.update({ cursor: next });
-      if (!page.nextPageToken) return;
+      if (next !== savedCursor) { await store.update({ cursor: next }); savedCursor = next; }
+      if (!page.nextPageToken) return foldersChanged;
       token = next;
     }
   }
 
   const guestBinding = guest => ({ root: guest.root, account: { id: guest.accountId } });
   const guestResource = guest => ({ id: guest.folder, resourceKey: guest.resourceKey });
+  async function guestArchive(session, guest, signal) {
+    const drive = client(session.token, { signal, resource: guestResource(guest) });
+    const folder = await verifySharedFolder(drive, guest.folder);
+    requireValue(folder.appProperties.trip === guest.trip && folder.appProperties.archive === guest.root, 'Il viaggio Drive non corrisponde all’invito.');
+    return archive(drive, guestBinding(guest), folder, signal);
+  }
 
   async function syncGuests(session, guests, signal) {
     const errors = { ...status.guestErrors };
@@ -117,11 +129,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       signal.throwIfAborted();
       if (guest.legacy || guest.accountId !== session.account.id) continue;
       try {
-        const drive = client(session.token, { signal, resource: guestResource(guest) });
-        const binding = guestBinding(guest);
-        const folder = await verifySharedFolder(drive, guest.folder);
-        requireValue(folder.appProperties.trip === guest.trip && folder.appProperties.archive === guest.root, 'Il viaggio Drive non corrisponde all’invito.');
-        const remote = archive(drive, binding, folder);
+        const remote = await guestArchive(session, guest, signal);
         for (const file of await remote.listOperations()) {
           signal.throwIfAborted();
           if (!await store.operation(file.appProperties.logical)) await store.receive(await remote.readOperation(file));
@@ -131,9 +139,9 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
           const op = await store.operation(item.id);
           await store.receive(await remote.push(op), true);
         }
-        for (const id of (await store.stats()).missing) {
+        for (const asset of await store.uncachedFor(guest.trip)) {
           signal.throwIfAborted();
-          if ((await store.asset(id))?.tripId === guest.trip) await fetchAsset(id, drive, binding, false, folder);
+          await fetchAsset(asset.id, remote, false, asset);
         }
         delete errors[guest.trip];
         updated = true;
@@ -147,19 +155,19 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     return updated;
   }
 
-  async function fetchAsset(id, drive, binding, force = false, folder) {
+  async function fetchAsset(id, remote, force = false, known) {
     const local = await repo.getBlob(id);
     if (local) return local;
     if (transfers.has(id)) return transfers.get(id);
     const action = (async () => {
-      const asset = await store.asset(id);
+      const asset = known ?? await store.asset(id);
       requireValue(asset, 'Il documento non è ancora disponibile su Google Drive.');
       if (asset.localOnly && !force) return;
       const estimate = await navigator.storage?.estimate?.().catch(() => null);
       if (Number.isFinite(estimate?.quota) && Number.isFinite(estimate?.usage) && asset.size > estimate.quota - estimate.usage) {
         throw new DOMException('Spazio locale insufficiente.', 'QuotaExceededError');
       }
-      const blob = await archive(drive, binding, folder).fetchAsset(asset);
+      const blob = await remote.fetchAsset(asset);
       await store.saveDownload(id, asset, blob);
       return blob;
     })();
@@ -180,13 +188,15 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   function schedule(delay = config.interval) {
     clearTimeout(timer);
     const guestOnline = status.guests.some(guest => !guest.legacy && guest.accountId === activeSession()?.account.id);
-    if (online() && status.authorized && (guestOnline || !automaticPaused && status.binding?.enabled && status.binding.automatic)) {
+    if (online() && status.authorized && (guestOnline || status.binding?.enabled && status.binding.automatic)) {
       timer = setTimeout(() => sync(false), Math.max(delay, retryAfter - Date.now()));
     }
   }
 
   function sync(manual = true) {
     if (working) return working;
+    clearTimeout(timer);
+    wakePending = false;
     working = coordinated(async () => {
       const [binding, selection, guests] = await Promise.all([store.binding(), store.access(), store.guests()]);
       access = selection;
@@ -194,16 +204,18 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       if (!online() || !session) return false;
       const guestIds = new Set(guests.map(guest => guest.trip));
       let guestsUpdated = false;
-      if (guests.length) {
+      if (guests.some(guest => !guest.legacy && guest.accountId === session.account.id)) {
         controller = new AbortController();
+        publish({ phase: 'sync' });
         try { guestsUpdated = await syncGuests(session, guests, controller.signal); }
-        finally { controller = undefined; }
+        finally { controller = undefined; publish({ phase: '' }); }
       }
-      if (!binding?.enabled || session.account.id !== binding.account.id || !manual && (!binding.automatic || automaticPaused)) return guestsUpdated;
+      if (!binding?.enabled || session.account.id !== binding.account.id || !manual && !binding.automatic) return guestsUpdated;
       controller = new AbortController();
       const { signal } = controller;
       const drive = client(session.token, { signal, resource: { id: binding.root, resourceKey: binding.resourceKey } });
-      const remote = archive(drive, binding);
+      const remote = archive(drive, binding, undefined, signal);
+      const scope = binding.account.id + '/' + binding.root;
       async function keepSelection() {
         signal.throwIfAborted();
         const now = await store.access();
@@ -211,49 +223,66 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       }
       publish({ phase: 'sync', error: '', diagnostic: '', step: 'Verifica archivio ITHACA' });
       try {
-        await verifyRoot(drive, binding.root);
-        const provisioned = new Set();
-        for (const item of await store.queued()) {
-          await keepSelection();
-          if (provisioned.has(item.tripId)) continue;
-          publish({ step: 'Creazione delle cartelle del viaggio' });
-          await remote.provision(await store.operation(item.id));
-          provisioned.add(item.tripId);
-        }
+        if (layoutKey !== scope || manual) await verifyRoot(drive, binding.root);
+        const queued = await store.queued();
         publish({ step: 'Lettura del registro remoto' });
-        await pull(drive, remote, binding, signal, guestIds);
-        for (const item of await store.queued()) {
-          await keepSelection();
-          const op = await store.operation(item.id);
-          const invite = status.ownerInvites.find(entry => entry.trip === op.tripId);
-          if (invite && op.events.some(event => event.store === 'trips' && !event.after)) {
-            await manageTripLink(drive, invite.folder, 'DELETE');
-            await store.saveOwnerInvite(op.tripId, null);
-          }
-          publish({ step: 'Invio delle modifiche in attesa' });
-          await store.receive(await remote.push(op, (row, sent, size) => {
-            const percent = size ? Math.floor(sent * 100 / size) : 0;
-            if (status.uploading?.id !== row.id || status.uploading.percent !== percent) {
-              publish({ step: 'Caricamento e verifica del documento', uploading: { id: row.id, name: row.name ?? 'Copertina', percent } });
+        let foldersChanged;
+        try { foldersChanged = await pull(drive, remote, binding, signal, guestIds); }
+        catch (error) {
+          if (error.status === 403) {
+            for (const item of queued) {
+              await keepSelection();
+              const op = await store.operation(item.id);
+              if (op.events.some(event => event.store === 'trips' && !event.before && event.after)) await remote.provision(op);
             }
-          }), true);
-          publish({ uploading: undefined });
+          }
+          throw error;
         }
-        publish({ step: 'Verifica della struttura Documenti' });
-        const folders = await remote.reconcileFolders({ migrateAgain: manual });
-        await store.refreshOwnerInvites(folders.filter(file => file.ownedByMe && directAnyonePermission(file.permissions ?? [])?.role === 'writer')
-          .map(file => ({ trip: file.appProperties.trip, folder: file.id, resourceKey: file.resourceKey })), binding.account.id);
-        const { waiting } = await store.stats();
+        const failedTrips = new Set();
+        let uploadError;
+        for (const item of queued) {
+          await keepSelection();
+          if (failedTrips.has(item.tripId)) continue;
+          try {
+            const op = await store.operation(item.id);
+            const invite = status.ownerInvites.find(entry => entry.trip === op.tripId);
+            if (invite && op.events.some(event => event.store === 'trips' && !event.after)) {
+              await manageTripLink(drive, invite.folder, 'DELETE');
+              await store.saveOwnerInvite(op.tripId, null);
+            }
+            publish({ step: 'Invio delle modifiche in attesa' });
+            await store.receive(await remote.push(op, (row, sent, size) => {
+              const percent = size ? Math.floor(sent * 100 / size) : 0;
+              if (status.uploading?.id !== row.id || status.uploading.percent !== percent) {
+                publish({ step: 'Caricamento e verifica del documento', uploading: { id: row.id, name: row.name ?? 'Copertina', percent } });
+              }
+            }), true);
+          } catch (error) {
+            if (signal.aborted || error.status === 401 || isRetryableDriveError(error)) throw error;
+            failedTrips.add(item.tripId);
+            uploadError ??= error;
+          } finally {
+            if (status.uploading) publish({ uploading: undefined });
+          }
+        }
+        if (layoutKey !== scope || manual || foldersChanged) {
+          publish({ step: 'Verifica della struttura Documenti' });
+          const folders = await remote.reconcileFolders({ migrateAgain: manual });
+          await store.refreshOwnerInvites(folders.filter(file => file.ownedByMe && directAnyonePermission(file.permissions ?? [])?.role === 'writer')
+            .map(file => ({ trip: file.appProperties.trip, folder: file.id, resourceKey: file.resourceKey })), binding.account.id);
+          layoutKey = scope;
+        }
+        if (uploadError) throw uploadError;
+        const { waiting, uncached, assignments } = await store.stats();
         if (waiting) throw Object.assign(new Error('Alcune operazioni Drive attendono una revisione precedente.'), { recoverable: true });
         await store.update({ dataLast: new Date().toISOString() });
         if (binding.downloads) {
           publish({ step: 'Download e verifica dei documenti' });
           let downloadError;
-          for (const id of (await store.stats()).missing) {
+          for (const asset of uncached) {
             await keepSelection();
-            const asset = await store.asset(id);
-            if (!asset || guestIds.has(asset.tripId) || await store.ownerOf(asset.tripId) !== binding.account.id) continue;
-            try { await fetchAsset(id, drive, binding); }
+            if (assignments[asset.tripId] !== binding.account.id) continue;
+            try { await fetchAsset(asset.id, remote, false, asset); }
             catch (error) {
               if (error.status === 401 || signal.aborted) throw error;
               downloadError ??= error;
@@ -265,21 +294,19 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         await store.update({ last: new Date().toISOString() });
         consecutiveErrors = 0;
         retryAfter = 0;
-        automaticPaused = false;
         return true;
       } finally { controller = undefined; publish({ phase: '', uploading: undefined }); }
     }).catch(async error => {
       await report(error);
       if (error.name !== 'AbortError' && online()) {
-        automaticPaused = !error.recoverable && !isRetryableDriveError(error);
-        retryAfter = Date.now() + Math.min(300_000, config.interval * 2 ** Math.min(5, consecutiveErrors++)) * (.8 + Math.random() * .4);
+        retryAfter = wakePending ? 0 : Date.now() + Math.min(300_000, 2_000 * 2 ** Math.min(8, consecutiveErrors++));
       }
       return false;
     }).finally(async () => {
-      working = undefined;
       publish({ step: '' });
       await refresh().catch(report);
-      schedule();
+      working = undefined;
+      schedule(wakePending ? 100 : retryAfter > Date.now() ? 0 : config.interval);
     });
     return working;
   }
@@ -302,8 +329,8 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       await store.selectAccount(account);
       access = await store.access();
       credential = { ...token, account };
-      automaticPaused = false;
       retryAfter = 0;
+      layoutKey = undefined;
       clearTimeout(expiry);
       expiry = setTimeout(() => authorizeAgain('Il token Google è scaduto. Ricollega Google Drive.'), Math.max(0, token.expires - Date.now()));
       publish({ account, storageQuota });
@@ -378,9 +405,30 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     await refresh();
     return sync();
   }
-  function awaken() { refresh().then(() => schedule(100)).catch(report); }
-  const connectivity = () => { if (!online()) controller?.abort(stopped()); publish({}); awaken(); };
+  function awaken() {
+    wakePending = true;
+    retryAfter = 0;
+    if (working || waking) return;
+    waking = refresh().then(() => { if (!working) schedule(100); }).catch(report).finally(() => { waking = undefined; });
+  }
+  const connectivity = () => {
+    if (!online()) { clearTimeout(timer); controller?.abort(stopped()); publish({}); return; }
+    publish({});
+    awaken();
+  };
   const foreground = () => { if (document.visibilityState !== 'hidden') awaken(); };
+
+  async function downloadArchive(tripId, session) {
+    const guest = (await store.guests()).find(entry => entry.trip === tripId);
+    if (guest) {
+      requireValue(!guest.legacy && guest.accountId === session.account.id, 'Apri il nuovo invito Drive con l’account Google associato al viaggio.');
+      return guestArchive(session, guest);
+    }
+    const binding = await store.binding();
+    requireValue(binding?.enabled && session.account.id === binding.account.id && await store.ownerOf(tripId) === binding.account.id,
+      'Collega l’archivio associato per scaricare il documento.');
+    return archive(client(session.token, { resource: { id: binding.root, resourceKey: binding.resourceKey } }), binding);
+  }
 
   return {
     get current() { return status; },
@@ -446,7 +494,8 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     subscribe(fn) { listeners.add(fn); fn(status); return () => listeners.delete(fn); },
     async start() {
       repo.onLocalChange(awaken);
-      addEventListener('focus', awaken);
+      addEventListener('focus', foreground);
+      addEventListener('pageshow', foreground);
       addEventListener('online', connectivity);
       addEventListener('offline', connectivity);
       document.addEventListener('visibilitychange', foreground);
@@ -460,7 +509,6 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       controller?.abort(stopped());
       await working;
       await store.setMode(mode);
-      automaticPaused = false;
       retryAfter = 0;
       access = await store.access();
       if (mode === 'local') authorizeAgain('');
@@ -487,21 +535,36 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       if (local) return local;
       access = await store.access();
       const asset = await store.asset(id);
-      const guest = asset && (await store.guests()).find(entry => entry.trip === asset.tripId);
-      const session = authorized();
-      if (guest) {
-        requireValue(!guest.legacy && guest.accountId === session.account.id, 'Apri il nuovo invito Drive con l’account Google associato al viaggio.');
-        const drive = client(session.token, { resource: guestResource(guest) });
-        const folder = await verifySharedFolder(drive, guest.folder);
-        requireValue(folder.appProperties.trip === guest.trip && folder.appProperties.archive === guest.root, 'Il viaggio Drive non corrisponde all’invito.');
-        return fetchAsset(id, drive, guestBinding(guest), true, folder);
-      }
-      const binding = await store.binding();
-      requireValue(binding?.enabled && session.account.id === binding.account.id && asset && await store.ownerOf(asset.tripId) === binding.account.id,
-        'Collega l’archivio associato per scaricare il documento.');
-      try { return await fetchAsset(id, client(session.token, { resource: { id: binding.root, resourceKey: binding.resourceKey } }), binding, true); }
+      requireValue(asset, 'Il documento non è ancora disponibile su Google Drive.');
+      try { return await fetchAsset(id, await downloadArchive(asset.tripId, authorized()), true, asset); }
       catch (error) { await report(error); throw error; }
       finally { awaken(); }
+    },
+    async downloadTrip(tripId) {
+      requireValue(!status.offlineTrip, 'Attendi il completamento del download in corso.');
+      publish({ offlineTrip: { id: tripId, saved: 0, total: 0 } });
+      try {
+        const files = await store.missingDocuments(tripId);
+        if (!files.length) return 0;
+        access = await store.access();
+        const session = authorized();
+        const remote = await downloadArchive(tripId, session);
+        let saved = 0;
+        let failure;
+        publish({ offlineTrip: { id: tripId, saved, total: files.length } });
+        for (const file of files) {
+          requireValue(authorized() === session, 'Ricollega Google Drive e riprova.');
+          try { await fetchAsset(file.id, remote, true); saved++; }
+          catch (error) {
+            if (error.status === 401 || !online() || error.name === 'QuotaExceededError') throw error;
+            failure ??= '«' + file.name + '» · ' + error.message;
+          }
+          publish({ offlineTrip: { id: tripId, saved, total: files.length } });
+        }
+        if (failure) throw new Error('Scaricati ' + saved + ' di ' + files.length + '. ' + failure);
+        return saved;
+      } catch (error) { await report(error); throw error; }
+      finally { publish({ offlineTrip: undefined }); await refresh().catch(report); }
     },
     async ensureBackup(tripId) {
       const snapshot = await repo.snapshot();
