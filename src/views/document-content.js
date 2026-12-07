@@ -1,4 +1,3 @@
-import { unzipSync } from '../../vendor/fflate-0.8.2.mjs';
 import { requireValue } from '../model.js';
 import { el, field, muted, select } from '../ui.js';
 
@@ -21,6 +20,7 @@ function xml(bytes) {
 
 async function officeParts(blob, pattern) {
   requireValue(blob.size <= officeBytes, 'Il documento è troppo grande per l’anteprima.');
+  const { unzipSync } = await import('../../vendor/fflate-0.8.2.mjs');
   let total = 0;
   let entries = 0;
   const names = new Set();

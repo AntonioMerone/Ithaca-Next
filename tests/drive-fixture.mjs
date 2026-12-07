@@ -187,7 +187,8 @@ export function simulatedDrive({ scoped = false, overrideResume = false } = {}) 
       await context.route(origin + '/**', handle);
       await context.route('https://accounts.google.com/gsi/client', route => route.fulfill({
         contentType: 'application/javascript', body: `window.google = { accounts: { oauth2: { initTokenClient(options) { return {
-          requestAccessToken() { const outcome = window.syntheticAuth || 'primary';
+          requestAccessToken(override) { const outcome = window.syntheticAuth || 'primary';
+            window.syntheticLoginHint = override?.login_hint;
             if (outcome === 'denied') options.callback({ error: 'access_denied' });
             else if (outcome === 'popup') options.error_callback({ type: 'popup_failed_to_open' });
             else options.callback({ access_token: 'synthetic-' + outcome, scope: options.scope, expires_in: 3600 });

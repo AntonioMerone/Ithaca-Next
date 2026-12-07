@@ -65,7 +65,7 @@ test('Drive · scadenza, riconnessione e risposta tardiva della sessione precede
       await window.checkDrive.add('In-attesa.txt');
     });
     await page.waitForFunction(() => !window.checkDrive.engine.current.authorized, null, wait);
-    await page.getByRole('link', { name: 'Ricollega Google Drive' }).waitFor(wait);
+    await page.getByRole('button', { name: 'Ricollega Google Drive' }).waitFor(wait);
     assert.equal(drive.files().filter(file => file.appProperties.kind === 'asset').length, 1);
     await page.evaluate(async () => {
       const { engine, state } = window.checkDrive;
@@ -80,7 +80,7 @@ test('Drive · scadenza, riconnessione e risposta tardiva della sessione precede
       const { current } = window.checkDrive.engine;
       return current.authorized && !current.queue.length && Object.keys(current.fileStates).length === 2;
     }, null, wait);
-    await page.getByRole('link', { name: 'Ricollega Google Drive' }).waitFor({ ...wait, state: 'hidden' });
+    await page.getByRole('button', { name: 'Ricollega Google Drive' }).waitFor({ ...wait, state: 'hidden' });
     assert.equal(await page.evaluate(() => window.checkDrive.engine.connect()), true);
     await page.evaluate(() => window.checkDrive.add('Successivo.txt'));
     await page.waitForFunction(() => {
@@ -97,7 +97,7 @@ test('Drive · scadenza, riconnessione e risposta tardiva della sessione precede
       const { current } = window.checkDrive.engine;
       return current.reconnectRequired && current.diagnostic.includes('HTTP 401');
     }, null, wait);
-    await page.getByRole('link', { name: 'Ricollega Google Drive' }).waitFor(wait);
+    await page.getByRole('button', { name: 'Ricollega Google Drive' }).waitFor(wait);
     drive.revoke(false);
     assert.equal(await page.evaluate(() => window.checkDrive.engine.connect()), true);
     await page.waitForFunction(() => {
@@ -105,5 +105,20 @@ test('Drive · scadenza, riconnessione e risposta tardiva della sessione precede
       return current.authorized && !current.queue.length && Object.keys(current.fileStates).length === 4;
     }, null, wait);
     assert.ok(drive.files().some(file => file.appProperties.kind === 'asset' && file.name === 'Dopo-401.txt'));
+
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.goto(server.url + '?header');
+    const header = page.locator('#header');
+    const reconnect = header.getByRole('button', { name: 'Ricollega Google Drive' });
+    await reconnect.waitFor(wait);
+    assert.equal(await reconnect.locator('.drive-reconnect-label').isVisible(), true);
+    assert.equal(await header.getByRole('link', { name: 'Impostazioni' }).isVisible(), true);
+    await page.setViewportSize({ width: 390, height: 800 });
+    assert.equal(await reconnect.locator('.drive-reconnect-label').isVisible(), false);
+    assert.equal(await reconnect.isVisible(), true);
+    await page.waitForFunction(() => window.google?.accounts?.oauth2 && document.documentElement.dataset.ithacaSyncStartup === 'ready', null, wait);
+    await reconnect.click();
+    await reconnect.waitFor({ ...wait, state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.syntheticLoginHint), 'viaggi@example.invalid');
   } finally { await browser?.close(); await server.close(); }
 });

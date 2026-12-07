@@ -54,7 +54,7 @@ export function requestDriveToken(options = {}) {
             : 'Autorizzazione Google interrotta. Puoi riprovare dalle Impostazioni.'));
         }
       });
-      client.requestAccessToken({ prompt: options.hint ? '' : 'select_account', ...(options.hint ? { hint: options.hint } : {}) });
+      client.requestAccessToken({ prompt: options.hint ? '' : 'select_account', ...(options.hint ? { login_hint: options.hint } : {}) });
     } catch (error) { deny(error); }
   });
 }

@@ -1,6 +1,5 @@
 import { Zip, ZipPassThrough } from '../vendor/fflate-0.8.2.mjs';
-import { sha256 } from '../vendor/noble-hashes-2.2.0/sha2.js';
-import { bytesToHex } from '../vendor/noble-hashes-2.2.0/utils.js';
+import { fingerprint, fingerprintHex } from './fingerprint.js';
 import { limits, requireValue } from './model.js';
 
 export const classicZipMax = 0xffff_fffe;
@@ -14,8 +13,7 @@ export function fitsSingleZip(data, assets) {
   return assets.length + 2 <= limits.entries && capacity <= classicZipMax;
 }
 
-export const fingerprint = () => sha256.create();
-export const fingerprintHex = hash => bytesToHex(hash.digest());
+export { fingerprint, fingerprintHex };
 
 export function zipWriter() {
   const parts = [];

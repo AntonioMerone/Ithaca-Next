@@ -28,7 +28,9 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   let wakePending = false;
   let waking;
   let layoutKey;
+  let verifiedScope;
   let connecting = false;
+  let startup;
   let refreshRevision = 0;
   let statusTimer;
   let status = { mode: 'personal', pickerConfigured, binding: null, assignments: {}, queue: [], conflicts: [], imports: [], missing: [], documents: [],
@@ -51,11 +53,10 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   }
   async function refresh() {
     const revision = ++refreshRevision;
-    const selection = await store.access();
-    const [stats, guests, ownerInvites] = await Promise.all([store.stats(), store.guests(), store.ownerInvites()]);
+    const { selection, ...stats } = await store.stats();
     if (revision !== refreshRevision) return status;
     access = selection;
-    publish({ ...stats, guests, ownerInvites });
+    publish(stats);
     return status;
   }
   function authorizeAgain(error, session = credential) {
@@ -290,11 +291,13 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
   async function coordinated(task) {
     if (navigator.locks?.request) return navigator.locks.request('ithaca-next:drive', { ifAvailable: true }, lock => lock ? task() : false);
     if (!await store.lease(owner)) return false;
+    let running = true;
+    const lostLease = () => { if (running) controller?.abort(stopped()); };
     const renew = setInterval(() => {
-      store.lease(owner).then(held => { if (!held) controller?.abort(stopped()); }).catch(() => controller?.abort(stopped()));
+      store.lease(owner).then(held => { if (!held) lostLease(); }).catch(lostLease);
     }, 20_000);
     try { return await task(); }
-    finally { clearInterval(renew); await store.release(owner); }
+    finally { running = false; clearInterval(renew); await store.release(owner); }
   }
 
   function schedule(delay = config.interval) {
@@ -317,7 +320,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
     let session;
     const scheduling = { manual, defer: at => { deferredUntil = Math.min(deferredUntil, at); } };
     working = coordinated(async () => {
-      const [binding, selection, guests] = await Promise.all([store.binding(), store.access(), store.guests()]);
+      const { binding, selection, guests } = await store.syncContext();
       access = selection;
       session = activeSession();
       if (!online() || !session) return false;
@@ -337,7 +340,11 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       const scope = binding.account.id + '/' + binding.root;
       publish({ phase: 'sync', step: 'Verifica archivio ITHACA' });
       try {
-        if (layoutKey !== scope || manual) await verifyRoot(drive, binding.root);
+        if (verifiedScope !== scope || manual) {
+          verifiedScope = undefined;
+          await verifyRoot(drive, binding.root);
+          verifiedScope = scope;
+        }
         const queued = await store.queued(undefined, session.account.id);
         async function beforePush(op) {
           const invite = status.ownerInvites.find(entry => entry.trip === op.tripId);
@@ -357,7 +364,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
           layoutKey = scope;
         }
         if (failure) showFailure(failure);
-        const { waiting, uncached, assignments } = await store.stats();
+        const { waiting, uncached } = await store.downloadPlan(binding.account.id, binding.downloads);
         if (waiting) throw Object.assign(new Error('Alcune operazioni Drive attendono una revisione precedente.'), { recoverable: true });
         await store.update({ dataLast: new Date().toISOString() }, binding);
         if (binding.downloads) {
@@ -365,7 +372,6 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
           let downloadError;
           for (const asset of uncached) {
             await keepSelection(session, signal);
-            if (assignments[asset.tripId] !== binding.account.id) continue;
             try { await fetchAsset(asset.id, remote, false, asset); }
             catch (error) {
               if (error.status === 401 || signal.aborted) throw error;
@@ -433,6 +439,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       retryAfter = 0;
       consecutiveErrors = 0;
       layoutKey = undefined;
+      verifiedScope = undefined;
       trackExpiry(credential);
       publish({ account, storageQuota });
       publish({ step: 'Ricerca dell’archivio ITHACA' });
@@ -441,6 +448,7 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
         if (binding) {
           const pinnedDrive = client(token.token, { resource: { id: binding.root, resourceKey: binding.resourceKey } });
           await sessionRequest(credential, () => verifyRoot(pinnedDrive, binding.root));
+          verifiedScope = binding.account.id + '/' + binding.root;
           await store.update({ enabled: true }, binding);
         } else {
           const roots = await sessionRequest(credential, async () => config.rootId ? [await verifyRoot(drive, config.rootId)] : discover(drive));
@@ -601,16 +609,18 @@ export function createSyncEngine(repo, { authorize = requestDriveToken, prepare 
       return result ? { ...result, active: true } : { folder: folder.id, resourceKey: folder.resourceKey, active: false };
     },
     subscribe(fn) { listeners.add(fn); fn(status); return () => listeners.delete(fn); },
-    async start() {
-      repo.onLocalChange(awaken);
-      addEventListener('focus', foreground);
-      addEventListener('pageshow', foreground);
-      addEventListener('online', connectivity);
-      addEventListener('offline', connectivity);
-      document.addEventListener('visibilitychange', foreground);
-      await store.migrate();
-      await refresh();
-      schedule(100);
+    start() {
+      return startup ??= (async () => {
+        await store.migrate();
+        await refresh();
+        repo.onLocalChange(awaken);
+        addEventListener('focus', foreground);
+        addEventListener('pageshow', foreground);
+        addEventListener('online', connectivity);
+        addEventListener('offline', connectivity);
+        document.addEventListener('visibilitychange', foreground);
+        schedule(100);
+      })().catch(error => { startup = undefined; throw error; });
     },
     prepare, connect, preview, bind, sync, refresh, report,
     async retry() { await working; return sync(); },

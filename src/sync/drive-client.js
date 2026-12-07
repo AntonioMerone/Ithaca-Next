@@ -139,20 +139,20 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     return byte;
   }
   async function upload(metadata, blob, progress = () => {}, checkpoint) {
-    const old = await confirmed(metadata.id);
+    const old = checkpoint?.fresh ? null : await confirmed(metadata.id);
     const check = file => {
       const verified = verify(file, metadata);
       if (Number(verified.size) !== blob.size) throw new Error('Dimensione del file Drive non corrispondente.');
       return verified;
     };
-    async function finish(file) {
+    async function finish(file, clearCheckpoint = true) {
       const verified = check(file);
-      if (checkpoint && blob.size) await checkpoint.save(null);
+      if (checkpoint && blob.size && clearCheckpoint) await checkpoint.save(null);
       progress(blob.size, blob.size);
       return verified;
     }
     if (old) return finish(old);
-    const saved = await checkpoint?.load();
+    const saved = checkpoint?.fresh ? null : await checkpoint?.load();
     if ((!saved && blob.size <= 256 * 1024) || !blob.size) {
       const boundary = 'ithaca-' + crypto.randomUUID();
       const body = new Blob(['--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
@@ -161,11 +161,11 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
       return retry(async () => {
         try {
           return await finish(await (await send(uploads, { query: { uploadType: 'multipart', fields: fileFields }, method: 'POST', body,
-            headers: { 'Content-Type': 'multipart/related; boundary=' + boundary } })).json());
+            headers: { 'Content-Type': 'multipart/related; boundary=' + boundary } })).json(), Boolean(saved));
         } catch (error) {
           if (error.status !== 409 && !isRetryableDriveError(error)) throw error;
           const existing = await confirmed(metadata.id);
-          if (existing) return finish(existing);
+          if (existing) return finish(existing, Boolean(saved));
           throw error;
         }
       });

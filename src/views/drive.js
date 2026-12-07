@@ -36,7 +36,7 @@ export function driveIndicator(ctx, tripId) {
   const link = nav(null, place, { class: 'button icon-button', icon: 'cloud' });
   ctx.cleanup(ctx.sync.subscribe(status => {
     const guest = status.guests.some(guest => guest.trip === tripId);
-    link.hidden = !guest && !(tripId ? status.assignments[tripId] : status.binding);
+    link.hidden = status.reconnectRequired || (!guest && !(tripId ? status.assignments[tripId] : status.binding));
     const text = label(status, tripId);
     link.title = text;
     link.setAttribute('aria-label', text);
@@ -48,10 +48,18 @@ export function driveIndicator(ctx, tripId) {
 }
 
 export function driveReconnect(ctx) {
-  const notice = el('p', { role: 'status', hidden: true },
-    nav('Ricollega Google Drive', place, { class: 'button primary', icon: 'warning' }));
-  ctx.cleanup(ctx.sync.subscribe(status => { notice.hidden = !status.reconnectRequired; }));
-  return notice;
+  const label = 'Ricollega Google Drive';
+  let ready = false;
+  let preparing;
+  const button = action(el('span', { class: 'drive-reconnect-label' }, label), () => {
+    if (ready && ctx.sync.current.online) ctx.run(() => ctx.sync.connect());
+    else ctx.go(place);
+  }, { class: 'primary drive-reconnect', icon: 'warning', ariaLabel: label, attrs: { title: label, hidden: true } });
+  ctx.cleanup(ctx.sync.subscribe(status => {
+    button.hidden = !status.reconnectRequired;
+    if (!button.hidden && status.online) preparing ??= ctx.sync.prepare().then(() => { ready = true; }, () => {});
+  }));
+  return button;
 }
 
 function valueText(value) {

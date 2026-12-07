@@ -3,7 +3,6 @@ import { baseMime, binaryMime, clean, optional, limits, requireValue, inspectFil
 import { matches } from '../projections.js';
 import { prepareFiles, download, fileName, shareableFile } from '../files.js';
 import { infoUrl } from './trips.js';
-import { documentContent } from './document-content.js';
 import { el, icon, action, nav, title, sectionTitle, muted, empty, input, select, field, submit, line, list,
   toolbar, humanSize, countLabel, join, menu, menuButton, form, confirmAction, dialog, chips } from '../ui.js';
 
@@ -311,6 +310,7 @@ export function viewer(ctx, file) {
       if (element.canPlayType(mime)) media = element;
     }
     if (!media) {
+      const { documentContent } = await import('./document-content.js');
       const content = await documentContent(file, blob, mime);
       if (ctx.active()) { if (content) preview.replaceChildren(content); else fallback(); }
       return;

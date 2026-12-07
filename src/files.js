@@ -21,7 +21,7 @@ export async function prepareFiles(files, { hash = true } = {}) {
 }
 
 export async function digestBlob(blob, signal) {
-  const { fingerprint, fingerprintHex } = await import('./zip-write.js');
+  const { fingerprint, fingerprintHex } = await import('./fingerprint.js');
   const hash = fingerprint();
   const block = 1024 * 1024;
   for (let offset = 0; offset < blob.size; offset += block) {

@@ -29,6 +29,11 @@ let generation = 0;
 let cleanup = [];
 let toastTimer;
 let pendingChanges = false;
+let dataRevision = 0;
+let snapshotRequest = 0;
+let appliedRequest = 0;
+let updatingView = false;
+let projection;
 const router = createRouter({ render: () => render(), permit: permitNavigation });
 const pwa = setupPwa({ banner: document.querySelector('#update'), dirty: () => dirty || Boolean(busyForm?.dataset.busy),
   redraw: () => { if (repo && snapshot && !dirty && router.current.path === '/settings') redraw(); }, toast });
@@ -73,8 +78,14 @@ document.addEventListener('keydown', event => {
 });
 
 async function refresh() {
-  snapshot = await repo.snapshot();
-  pendingChanges = false;
+  const request = ++snapshotRequest;
+  const revision = dataRevision;
+  const next = await repo.snapshot();
+  if (request < appliedRequest) return;
+  appliedRequest = request;
+  snapshot = next;
+  projection = undefined;
+  pendingChanges = revision !== dataRevision;
 }
 async function run(fn, rejected) {
   try { return await fn(); }
@@ -102,8 +113,9 @@ function redraw(key) {
 
 function context(route, trip, token) {
   const isActive = () => token === generation;
+  if (trip && projection?.id !== trip.id) projection = { id: trip.id, data: tripData(snapshot, trip.id) };
   return {
-    trip, data: trip ? tripData(snapshot, trip.id) : null,
+    trip, data: trip ? projection.data : null,
     get snapshot() { return snapshot; },
     get route() { return router.current; },
     repo, sync, refresh, redraw, toast, run, active: isActive,
@@ -234,14 +246,14 @@ function render(focus = true) {
   const label = overviewPage ? 'I miei viaggi' : router.state.fromLabel || fallbackLabel;
   const back = action(el('span', { class: 'back-label' }, label), () => overviewPage ? ctx.go('/') : ctx.back(fallback),
     { class: 'plain back', icon: 'arrow', ariaLabel: 'Indietro a ' + label });
+  const reconnect = route.path !== '/settings/drive' && driveReconnect(ctx);
   const right = trip ? [iconNav('search', 'Cerca nel viaggio', tripPath(trip.id, 'search')),
-    overviewPage && driveIndicator(ctx, trip.id), overviewPage && tripMenu(ctx, trip, true)]
-    : homePage ? [driveIndicator(ctx), iconNav('settings', 'Impostazioni', '/settings')] : [];
+    overviewPage && driveIndicator(ctx, trip.id), reconnect, overviewPage && tripMenu(ctx, trip, true)]
+    : homePage ? [driveIndicator(ctx), reconnect, iconNav('settings', 'Impostazioni', '/settings')] : [reconnect];
   header.replaceChildren(el('div', { class: 'header-inner' }, homePage ? brand : back,
     !homePage && el('div', { class: 'header-brand' }, brand), el('div', { class: 'header-actions' }, right)));
   main.classList.toggle('has-tabs', tab);
   main.replaceChildren(view[1]);
-  if (route.path !== '/settings/drive') main.prepend(driveReconnect(ctx));
   navigation.replaceChildren(...(tab ? [el('nav', { class: 'tabs', 'aria-label': 'Navigazione viaggio' },
     el('div', { class: 'tabs-inner' }, [['', 'Riepilogo', 'compass'], ...sections].map(([key, text, symbol]) =>
       nav(el('span', {}, text), tripPath(trip.id, key), { class: 'tab', icon: symbol, iconSize: 20, current: key === section, tab: true }))))] : []));
@@ -270,6 +282,22 @@ function startDrive() {
   }).finally(() => clearTimeout(timer));
 }
 
+function refreshChangedView() {
+  const blocked = () => dirty || busyForm?.dataset.busy || document.querySelector('dialog[open]');
+  if (!pendingChanges || updatingView || blocked()) return;
+  updatingView = true;
+  run(async () => {
+    await refresh();
+    if (pendingChanges || blocked()) return true;
+    if (router.current.path === '/settings/drive') await sync.refresh();
+    else if (router.current.path !== '/settings/backup') redraw();
+    return true;
+  }).then(ok => {
+    updatingView = false;
+    if (ok) refreshChangedView();
+  });
+}
+
 export async function start(phase) {
   let step = 'indexeddb';
   const mark = (name, details) => { step = name; phase(name, details); };
@@ -295,18 +323,11 @@ export async function start(phase) {
     router.start();
     mark('ready');
     subscribe(() => {
+      dataRevision++;
       pendingChanges = true;
-      if (!dirty && !busyForm?.dataset.busy && !document.querySelector('dialog[open]')) {
-        run(async () => {
-          await refresh();
-          if (router.current.path === '/settings/drive') await sync.refresh();
-          else if (!dirty && router.current.path !== '/settings/backup') redraw();
-        });
-      }
+      refreshChangedView();
     });
-    addEventListener('focus', () => {
-      if (pendingChanges && !dirty && !document.querySelector('dialog[open]')) run(async () => { await refresh(); if (!dirty) redraw(); });
-    });
+    addEventListener('focus', refreshChangedView);
   } catch (error) {
     console.warn('[Ithaca avvio] Archivio locale non disponibile', step, error?.name);
     mark('failed');

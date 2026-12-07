@@ -9,10 +9,28 @@ const fields = row => {
   const { revision, updatedAt, ...content } = row;
   return content;
 };
+const matchesState = (row, key) => row.id.startsWith(key);
+const assignmentsOf = states => Object.fromEntries(states.filter(row => matchesState(row, 'drive-trip/'))
+  .map(row => [row.id.slice(11), row.value]));
+const selectionOf = (mode, account) => ({ mode: mode === 'local' ? 'local' : 'personal', account });
+function controlsOf(states) {
+  const rows = new Map(states.map(row => [row.id, row]));
+  return {
+    binding: rows.get('binding'), selection: selectionOf(rows.get('driveMode')?.value, rows.get('directAccount')?.value),
+    guests: states.filter(row => matchesState(row, 'guest/')).map(row => row.value),
+    ownerInvites: states.filter(row => matchesState(row, 'owner-invite/')).map(row => row.value),
+    imports: rows.get('imports')?.value ?? []
+  };
+}
+const waitingFor = (states, assignments, account) => states
+  .filter(row => matchesState(row, 'waiting/') && assignments[row.id.slice(8)] === account)
+  .reduce((sum, row) => sum + row.value, 0);
 
 export function createSyncStorage(transact, stores, changed) {
   const read = (names, fn) => transact(names, 'readonly', fn);
   const write = fn => transact(stores, 'readwrite', fn);
+  const writeState = fn => transact(['syncState'], 'readwrite', fn);
+  const writeLinks = fn => transact(['syncLinks'], 'readwrite', fn);
   const state = t => t.get('syncState', 'binding');
   const guestState = (t, id) => t.get('syncState', 'guest/' + id);
   const guestRows = async t => (await t.all('syncState')).filter(row => row.id.startsWith('guest/'));
@@ -86,16 +104,19 @@ export function createSyncStorage(transact, stores, changed) {
           await t.put(name, { ...row, revision });
         }
         const heads = states.get(key)?.heads ?? [];
-        const savedRevision = key + '/' + revision;
-        if (!await t.get('syncRevisions', savedRevision)) await t.put('syncRevisions', { id: savedRevision, heads });
-        await t.put('syncRevisions', { id: key, revision, heads });
+        if (last?.revision !== revision || !equal(last.heads, heads)) {
+          const savedRevision = key + '/' + revision;
+          if (!await t.has('syncRevisions', savedRevision)) await t.put('syncRevisions', { id: savedRevision, heads });
+          await t.put('syncRevisions', { id: key, revision, heads });
+        }
         if (assetStores.includes(name) && assets.has(row.id)) {
           const asset = assets.get(row.id);
           const previous = await t.get('syncAssets', row.id);
           const localSha = previous?.localSha;
           if (localSha && localSha !== asset.sha) await t.remove('blobs', row.id);
-          await t.put('syncAssets', { ...asset, id: row.id, tripId, store: name,
-            localSha: localSha === asset.sha ? localSha : undefined, localOnly: previous?.sha === asset.sha && previous.localOnly });
+          const updated = { ...asset, id: row.id, tripId, store: name,
+            localSha: localSha === asset.sha ? localSha : undefined, localOnly: previous?.sha === asset.sha && previous.localOnly };
+          if (!equal(previous, updated)) await t.put('syncAssets', updated);
         }
       }
     }
@@ -174,7 +195,9 @@ export function createSyncStorage(transact, stores, changed) {
   }
 
   return {
-    migrate: () => write(migrate),
+    async migrate() {
+      if (!await read(['syncState'], t => t.has('syncState', 'direct-drive-v3'))) await write(migrate);
+    },
     capture(t, binding) {
       const staged = new Map();
       async function note(store, id, after) {
@@ -259,15 +282,13 @@ export function createSyncStorage(transact, stores, changed) {
       });
       changed();
     },
-    ownerInvites: () => read(['syncState'], async t => (await t.all('syncState'))
-      .filter(row => row.id.startsWith('owner-invite/')).map(row => row.value)),
     async saveOwnerInvite(trip, invite) {
-      await write(t => invite ? t.put('syncState', { id: 'owner-invite/' + trip, value: { trip, ...invite } }) :
+      await writeState(t => invite ? t.put('syncState', { id: 'owner-invite/' + trip, value: { trip, ...invite } }) :
         t.remove('syncState', 'owner-invite/' + trip));
       changed();
     },
     async refreshOwnerInvites(invites, account) {
-      const updated = await write(async t => {
+      const updated = await writeState(async t => {
         const incoming = new Map(invites.map(invite => [invite.trip, invite]));
         let modified = false;
         for (const row of await t.all('syncState')) {
@@ -289,35 +310,50 @@ export function createSyncStorage(transact, stores, changed) {
       await write(t => bindArchive(t, value));
       changed();
     },
-    access: () => read(['syncState'], async t => ({ mode: (await t.get('syncState', 'driveMode'))?.value === 'local' ? 'local' : 'personal',
-      account: (await t.get('syncState', 'directAccount'))?.value })),
+    access: () => read(['syncState'], async t => {
+      const [mode, account] = await Promise.all([t.get('syncState', 'driveMode'), t.get('syncState', 'directAccount')]);
+      return selectionOf(mode?.value, account?.value);
+    }),
+    syncContext: () => read(['syncState'], async t => controlsOf(await t.all('syncState'))),
     async setMode(mode) {
       requireValue(['personal', 'local'].includes(mode), 'Scegli una modalità di archiviazione valida.');
-      await write(t => t.put('syncState', { id: 'driveMode', value: mode }));
+      await writeState(t => t.put('syncState', { id: 'driveMode', value: mode }));
       changed();
     },
-    update: (value, expected) => write(async t => {
+    update: (value, expected) => writeState(async t => {
       const binding = await state(t);
       if (expected && (binding?.account.id !== expected.account.id || binding.root !== expected.root)) {
         throw new DOMException('Archivio Drive cambiato.', 'AbortError');
       }
-      if (binding) {
+      if (binding && Object.keys(value).some(key => !equal(value[key], binding[key]))) {
         const updated = { ...binding, ...value };
         await t.put('syncState', updated);
         await saveAccount(t, updated);
       }
     }),
+    downloadPlan: (account, downloads) => read(downloads ? ['syncState', 'syncAssets', 'blobs', 'files', 'covers'] : ['syncState'], async t => {
+      const states = await t.all('syncState');
+      const assignments = assignmentsOf(states);
+      const waiting = waitingFor(states, assignments, account);
+      if (waiting || !downloads) return { waiting, uncached: [] };
+      const [assets, blobKeys, files, covers] = await Promise.all([t.all('syncAssets'), t.keys('blobs'), t.keys('files'), t.keys('covers')]);
+      const local = new Set(blobKeys);
+      const visible = new Set([...files, ...covers]);
+      return { waiting, uncached: assets.filter(asset => assignments[asset.tripId] === account && !asset.localOnly &&
+        visible.has(asset.id) && !local.has(asset.id)) };
+    }),
     async stats() {
       return read(['syncState', 'syncQueue', 'syncLog', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
-        const binding = await state(t);
-        const [queue, conflicts, assets, trips, imports, states, files, covers, blobKeys] = await Promise.all([
-          t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState'),
+        const [queue, conflicts, assetIds, trips, states, files, covers, blobKeys] = await Promise.all([
+          t.all('syncQueue'), t.all('syncConflicts'), t.keys('syncAssets'), t.all('trips'), t.all('syncState'),
           t.all('files'), t.all('covers'), t.keys('blobs')
         ]);
-        const confirmed = new Set(assets.map(asset => asset.id));
+        const controls = controlsOf(states);
+        const { binding, selection, guests } = controls;
+        const confirmed = new Set(assetIds);
         const localFiles = new Set(blobKeys);
-        const assignments = Object.fromEntries(states.filter(row => row.id.startsWith('drive-trip/')).map(row => [row.id.slice(11), row.value]));
-        const guestAccounts = new Map(states.filter(row => row.id.startsWith('guest/')).map(row => [row.value.trip, row.value.accountId]));
+        const assignments = assignmentsOf(states);
+        const guestAccounts = new Map(guests.map(guest => [guest.trip, guest.accountId]));
         const pending = new Set();
         const failed = new Set();
         for (const entry of queue) {
@@ -346,19 +382,15 @@ export function createSyncStorage(transact, stores, changed) {
           if (doc) doc.missing++;
         }
         const documents = [...inTrip.values()];
-        for (const doc of documents) {
-          const link = binding && await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
+        if (binding) await Promise.all(documents.map(async doc => {
+          const link = await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
           if (link?.confirmed) doc.folder = link.remoteId;
-        }
-        const selected = states.find(row => row.id === 'directAccount')?.value?.id;
+        }));
+        const selected = selection.account?.id;
         const lastUploadFailure = queue.filter(row => row.failedAt && selected &&
           (guestAccounts.get(row.tripId) ?? assignments[row.tripId]) === selected)
           .sort((a, b) => b.failedAt - a.failedAt)[0]?.failures?.at(-1)?.diagnostic;
-        const waiting = states.filter(row => row.id.startsWith('waiting/') && assignments[row.id.slice(8)] === binding?.account.id)
-          .reduce((sum, row) => sum + row.value, 0);
-        const missingIds = new Set(missing);
-        return { binding, queue, conflicts, missing, trips, documents, assignments, fileStates, lastUploadFailure,
-          uncached: assets.filter(asset => !asset.localOnly && missingIds.has(asset.id)), imports: imports?.value ?? [], waiting };
+        return { ...controls, queue, conflicts, missing, trips, documents, assignments, fileStates, lastUploadFailure };
       });
     },
     async acceptImports() {
@@ -375,14 +407,14 @@ export function createSyncStorage(transact, stores, changed) {
       changed();
     },
     async lease(owner) {
-      return write(async t => {
+      return writeState(async t => {
         const lease = await t.get('syncState', 'lease');
         if (lease && lease.owner !== owner && lease.until > Date.now()) return false;
         await t.put('syncState', { id: 'lease', owner, until: Date.now() + 120_000 });
         return true;
       });
     },
-    release: owner => write(async t => {
+    release: owner => writeState(async t => {
       if ((await t.get('syncState', 'lease'))?.owner === owner) await t.remove('syncState', 'lease');
     }),
     trip: id => read(['trips'], t => t.get('trips', id)),
@@ -393,7 +425,11 @@ export function createSyncStorage(transact, stores, changed) {
       const account = (await state(t))?.account.id;
       const rows = [];
       if (account && (!expectedAccount || account === expectedAccount)) {
-        for (const row of await t.all('syncQueue')) if (await ownerOf(t, row.tripId) === account) rows.push(row);
+        const owners = new Map();
+        for (const row of await t.all('syncQueue')) {
+          if (!owners.has(row.tripId)) owners.set(row.tripId, await ownerOf(t, row.tripId));
+          if (owners.get(row.tripId) === account) rows.push(row);
+        }
       }
       return rows.sort((a, b) => a.sequence - b.sequence);
     }),
@@ -407,14 +443,14 @@ export function createSyncStorage(transact, stores, changed) {
         notBefore: now + (retryAfter || 0), retryAt: now + Math.max(delay, retryAfter || 0) });
     }),
     link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
-    reserveLink: (id, remoteId) => transact(['syncLinks'], 'readwrite', async t => {
+    reserveLink: (id, remoteId) => writeLinks(async t => {
       const saved = await t.get('syncLinks', id);
       if (saved) return saved.remoteId;
       await t.add('syncLinks', { id, remoteId, confirmed: false });
       return remoteId;
     }),
-    saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
-    saveUploadSession: (id, session) => transact(['syncLinks'], 'readwrite', t => session ?
+    saveLink: (id, remoteId, confirmed = false) => writeLinks(t => t.put('syncLinks', { id, remoteId, confirmed })),
+    saveUploadSession: (id, session) => writeLinks(t => session ?
       t.put('syncLinks', { id, session }) : t.remove('syncLinks', id)),
     missingDocuments: tripId => read(['files', 'blobs'], async t => {
       const local = new Set(await t.keys('blobs'));

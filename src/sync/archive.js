@@ -52,12 +52,16 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
   const cacheKey = key => account + '/' + (root ?? 'root') + '/' + key;
   async function plannedId(key) {
     const saved = await storage.link(cacheKey(key));
-    if (saved) return saved.remoteId;
-    return storage.reserveLink(cacheKey(key), await drive.generateId());
+    if (saved) return { id: saved.remoteId, fresh: false };
+    const generated = await drive.generateId();
+    const id = await storage.reserveLink(cacheKey(key), generated);
+    return { id, fresh: id === generated };
   }
-  function upload(metadata, blob, progress) {
-    const key = cacheKey('upload/' + metadata.id);
-    return drive.upload(metadata, blob, progress, {
+  async function upload(plan, metadata, blob, progress) {
+    const { id, fresh } = await plannedId(plan);
+    const key = cacheKey('upload/' + id);
+    return drive.upload({ id, ...metadata }, blob, progress, {
+      fresh,
       load: async () => (await storage.link(key))?.session,
       save: session => storage.saveUploadSession(key, session)
     });
@@ -82,7 +86,10 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
             'La cartella del viaggio condiviso non è accessibile.');
         }
         requireValue(!sharedFolder || remote, 'La cartella ' + name + ' non è accessibile. Aprila in Drive e autorizzala con Google Picker, se disponibile.');
-        if (!remote) remote = await drive.createFolder({ id: await plannedId(key), name, appProperties, ...(parent ? { parents: [parent] } : {}) });
+        if (!remote) {
+          const { id } = await plannedId(key);
+          remote = await drive.createFolder({ id, name, appProperties, ...(parent ? { parents: [parent] } : {}) });
+        }
         if (!saved?.confirmed) await storage.saveLink(cacheKey(key), remote.id, true);
       }
     }
@@ -162,7 +169,7 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
     } else {
       requireValue(blob, 'Il contenuto originale di un allegato in attesa non è disponibile.');
       progress(row, 0, row.size);
-      file = await upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
+      file = await upload('asset/' + row.id + '/' + sha, { name, mimeType: driveMime(row.mime),
         parents: [parent], appProperties }, blob, (sent, total) => progress(row, sent, total));
       await verifyBytes(file, row.size, sha);
     }
@@ -248,7 +255,7 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
       const uploaded = validateOperation({ ...op, events }, { remote: true });
       const blob = json(uploaded);
       requireValue(blob.size <= config.maxOperationBytes, 'L’operazione contiene troppi dati testuali per il protocollo Drive. I dati locali restano disponibili.');
-      const file = await upload({ id: await plannedId('op/' + op.id), name: op.id + '.json', mimeType: 'application/json',
+      const file = await upload('op/' + op.id, { name: op.id + '.json', mimeType: 'application/json',
         parents: [folders.operations], appProperties: fileTag('operation', op.tripId, { logical: op.id }) }, blob);
       await verifyBytes(file, blob.size, await digestBlob(blob, signal));
       return uploaded;

@@ -52,6 +52,7 @@ test('Drive · invii indipendenti, conferma integrale e ripresa dopo nuova autor
     });
 
     drive.failUpload('Bloccato.pdf', { status: 403, reason: 'insufficientPermissions' });
+    drive.loseResponse('asset');
     await page.evaluate(async ({ trip, hello }) => {
       const { add, repo } = window.testDrive;
       await Promise.all([
@@ -79,7 +80,7 @@ test('Drive · invii indipendenti, conferma integrale e ripresa dopo nuova autor
     await page.evaluate(({ trip, chunk }) => window.testDrive.add(trip, [{ name: 'grande.bin', size: chunk * 2 + 5 }]), { trip, chunk });
     await page.waitForFunction(() => {
       const { current } = window.testDrive.engine;
-      return !current.authorized && /scaduta/.test(current.error) && current.diagnostic.includes('grande.bin');
+      return current.reconnectRequired && current.diagnostic.includes('grande.bin');
     }, null, pause);
     assert.equal(assets().length, 3);
     assert.deepEqual(drive.chunks().filter(entry => entry.name === 'grande.bin').map(entry => entry.offset), [0]);
