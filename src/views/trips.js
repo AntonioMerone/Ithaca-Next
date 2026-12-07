@@ -5,6 +5,7 @@ import { logistics, legTitle, legLabel } from '../projections.js';
 import { expenseTotals, formatMoney } from '../money.js';
 import { defaultCurrency } from '../preferences.js';
 import { compressCover } from '../files.js';
+import { shareTrip } from './invites.js';
 import { el, icon, action, nav, title, sectionTitle, muted, input, field, group, submit, line, list,
   toolbar, join, countLabel, menu, menuButton, menuLink, form, confirmAction } from '../ui.js';
 
@@ -57,7 +58,7 @@ export const tripMenu = (ctx, trip, report = false) => menu('Menu di ' + trip.na
   menuLink('Modifica viaggio', tripPath(trip.id, 'edit')),
   menuLink('Colore del viaggio', withQuery(tripPath(trip.id, 'edit'), { field: 'color' })),
   report && menuLink('Esporta backup', withQuery('/settings/backup', { trip: trip.id })),
-  menuButton('Elimina viaggio', () => removeTrip(ctx, trip), true)
+  !ctx.sync.guest(trip.id) && menuButton('Elimina viaggio', () => removeTrip(ctx, trip), true)
 ]);
 
 function colorPicker(ctx, trip, name) {
@@ -86,7 +87,9 @@ function tripCard(ctx, entry, label, lead = false) {
   const photo = cover(ctx, trip);
   const actions = tripMenu(ctx, trip);
   const link = nav([
-      el('span', { class: 'trip-card-meta' }, label && el('span', { class: 'trip-kind' }, label)),
+      el('span', { class: 'trip-card-meta' }, label && el('span', { class: 'trip-kind' }, label),
+        ctx.sync.guest(trip.id) ? el('span', { class: 'trip-kind' }, 'Viaggio condiviso') :
+          ctx.sync.ownerInvite(trip.id) && el('span', { class: 'trip-kind' }, 'Condiviso')),
       el('span', { class: 'trip-card-copy' }, el('strong', {}, trip.name), el('span', { class: 'trip-date' }, icon('calendar', 17), datePair(trip)),
         el('span', { class: 'trip-timing' }, join(timing.group === 'past' ? '' : timing.departure || timing.label,
           timing.duration ? countLabel(timing.duration, 'giorno', 'giorni') + ' di viaggio' : ''))),
@@ -211,7 +214,7 @@ export function tripEditor(ctx, trip) {
   return [heading, el('div', { class: 'narrow stack' }, title(heading), el('div', { class: 'panel form-panel' }, body),
     trip?.legacy && el('details', { class: 'panel section-panel disclosure' }, el('summary', {}, 'Dati originali di Ithaca'),
       el('pre', { class: 'legacy-data' }, JSON.stringify(trip.legacy, null, 2))),
-    editing && action('Elimina viaggio', () => removeTrip(ctx, trip), { class: 'plain danger' }))];
+    editing && !ctx.sync.guest(trip.id) && action('Elimina viaggio', () => removeTrip(ctx, trip), { class: 'plain danger' }))];
 }
 
 export function infoUrl(tripId, itemId, edit = false) {
@@ -281,6 +284,9 @@ export function summary(ctx, notes) {
     el('strong', {}, date ? date.slice(-2).replace(/^0/, '') : 'Da definire'), date && el('span', {}, fullDate(date)));
   return ['Riepilogo', el('div', { class: 'stack summary' },
     tripHero(ctx, trip),
+    ctx.sync.canShare(trip.id) && toolbar(action('Condividi viaggio', () => shareTrip(ctx, trip), { icon: 'share' })),
+    ctx.sync.guest(trip.id) && muted(ctx.sync.current.guestErrors[trip.id] ??
+      (ctx.sync.guest(trip.id).revoked ? 'L’accesso remoto al viaggio è stato revocato.' : 'Viaggio condiviso')),
     nav([dateCard('Partenza', trip.startDate), dateCard('Ritorno', trip.endDate),
       el('span', { class: 'date-edit' }, icon('edit', 18), trip.startDate && trip.endDate ? 'Modifica date' : 'Aggiungi date')], path('edit'),
     { class: 'panel date-panel' }),

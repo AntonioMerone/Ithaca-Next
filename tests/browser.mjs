@@ -15,7 +15,7 @@ import { pairingCode, root as officialRoot, simulatedOfficialDrive, workerUrl } 
 import { addDays, today } from '../src/dates.js';
 import { formatMoney } from '../src/money.js';
 import { record, tripPalette } from '../src/model.js';
-import { unzipSync } from '../vendor/fflate-0.8.2.mjs';
+import { unzipSync, zipSync } from '../vendor/fflate-0.8.2.mjs';
 
 let server;
 let browser;
@@ -250,7 +250,7 @@ test('Edge · Proiezioni demo, PDF offline, download e ripristino ZIP', { timeou
     const docDownload = page.waitForEvent('download');
     await button(page, 'Scarica originale').click();
     assert.equal(digest(await readFile(await (await docDownload).path())), digest(pdf.buffer));
-    await button(page, 'Indietro a Documenti').click();
+    await button(page.getByRole('dialog', { name: pdf.name }), 'Chiudi').click();
     await heading(page, 'Documenti');
     await page.getByRole('button', { name: 'Menu documento ' + pdf.name }).click();
     await button(page, 'Rinomina o collega').click();
@@ -1290,7 +1290,7 @@ test('Edge · Archivio ufficiale su due dispositivi, ripartenza senza login Goog
   const project = new URL('../', import.meta.url);
   const release = await serve({ readAsset: async path => {
     const data = await readFile(new URL(path, project));
-    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace("officialEndpoint: ''", "officialEndpoint: '" + workerUrl + "'")) : data;
+    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace(/officialEndpoint: '[^']*'/, "officialEndpoint: '" + workerUrl + "'")) : data;
   } });
   const gateway = simulatedOfficialDrive(new URL(release.url).origin);
   const first = await setup(390);
@@ -1413,6 +1413,170 @@ test('Edge · Archivio ufficiale su due dispositivi, ripartenza senza login Goog
   } finally { await Promise.all([first.context.close(), second.context.close(), personalProfile.context.close()]); await release.close(); }
 });
 
+test('Edge · Inviti indipendenti, modifica offline, revoca e anteprime documenti', { timeout: 150_000 }, async () => {
+  const project = new URL('../', import.meta.url);
+  const release = await serve({ readAsset: async path => {
+    const data = await readFile(new URL(path, project));
+    return path === 'src/sync/config.js' ? Buffer.from(data.toString().replace(/officialEndpoint: '[^']*'/, "officialEndpoint: '" + workerUrl + "'")) : data;
+  } });
+  const gateway = simulatedOfficialDrive(new URL(release.url).origin);
+  const owner = await setup(900);
+  const guest = await setup(390);
+  const [A, B] = [owner.page, guest.page];
+  const openRoute = (page, path) => page.evaluate(path => { location.hash = path; }, path);
+  const awake = page => page.evaluate(() => dispatchEvent(new Event('online')));
+  const upload = async (page, files) => {
+    await button(page, 'Aggiungi documenti').click();
+    await page.locator('input[type=file]').setInputFiles(files);
+    await button(page, 'Salva file').click();
+  };
+  const makeLink = async path => {
+    await openRoute(A, path);
+    await button(A, 'Condividi viaggio').click();
+    const box = A.getByRole('dialog', { name: 'Condividi viaggio' });
+    await button(box, 'Genera link').click();
+    const url = await box.getByLabel('Link di invito').inputValue();
+    await button(box, 'Chiudi').click();
+    return url;
+  };
+  const join = async (url, name) => {
+    await B.goto(url);
+    await heading(B, 'Invito a un viaggio');
+    await button(B, 'Accetta viaggio').click();
+    await heading(B, name).catch(async error => {
+      const state = await B.evaluate(async () => {
+        const { openDatabase, createRepository } = await import('./src/db.js');
+        const db = await openDatabase();
+        try {
+          const repo = createRepository(db);
+          return { screen: document.querySelector('main').innerText.slice(0, 900), trips: (await repo.snapshot()).trips.map(trip => trip.name),
+            guests: (await repo.sync.guests()).length };
+        } finally { db.close(); }
+      });
+      throw new Error('Accettazione invito: ' + JSON.stringify(state), { cause: error });
+    });
+  };
+  try {
+    for (const { context } of [owner, guest]) await gateway.install(context);
+    await A.goto(release.url);
+    await B.goto(release.url);
+    await heading(A, 'I miei viaggi');
+    await heading(B, 'I miei viaggi');
+    await addTrip(B, 'Viaggio su questo telefono');
+    await openRoute(B, '/settings/drive');
+    await selectStorageMode(B, 'local');
+    const shared = await addTrip(A, 'Viaggio condivisibile');
+    await openRoute(A, '/');
+    await heading(A, 'I miei viaggi');
+    const another = await addTrip(A, 'Secondo invito');
+    await openRoute(A, '/');
+    await heading(A, 'I miei viaggi');
+    await addTrip(A, 'Archivio riservato');
+    await openRoute(A, shared + '/documents');
+    const docx = zipSync({ 'word/document.xml': Buffer.from('<w:document xmlns:w="urn:word"><w:body><w:p><w:r><w:t>Documento Word sintetico</w:t></w:r></w:p></w:body></w:document>') });
+    const xlsx = zipSync({
+      'xl/workbook.xml': Buffer.from('<workbook xmlns:r="urn:rel"><sheets><sheet name="Primo" r:id="r1"/><sheet name="Secondo" r:id="r2"/></sheets></workbook>'),
+      'xl/_rels/workbook.xml.rels': Buffer.from('<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/><Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>'),
+      'xl/worksheets/sheet1.xml': Buffer.from('<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>Primo valore</t></is></c></row></sheetData></worksheet>'),
+      'xl/worksheets/sheet2.xml': Buffer.from('<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>Secondo valore</t></is></c></row></sheetData></worksheet>')
+    });
+    await upload(A, [pdf, { name: 'Avviso.txt', mimeType: 'text/plain', buffer: Buffer.from('<script>window.unsafe = true</script>') },
+      { name: 'Righe.csv', mimeType: 'text/csv', buffer: Buffer.from('Luogo;Costo\n"Roma; centro";12') },
+      { name: 'Lettera.docx', mimeType: 'application/octet-stream', buffer: Buffer.from(docx) },
+      { name: 'Conti.xlsx', mimeType: 'application/octet-stream', buffer: Buffer.from(xlsx) }]);
+    await byText(A, 'Avviso.txt').waitFor();
+    await openRoute(A, '/settings/drive');
+    await A.getByLabel('Codice Ithaca', { exact: true }).fill(pairingCode);
+    await button(A, 'Autorizza e collega').click();
+    await byText(A, 'Informazioni sincronizzate').waitFor({ timeout: 25_000 });
+    const first = await makeLink(shared);
+    const second = await makeLink(another);
+    await join(first, 'Viaggio condivisibile');
+    await join(second, 'Secondo invito');
+    await openRoute(B, '/');
+    await link(B, 'Apri Viaggio su questo telefono').waitFor();
+    await link(B, 'Apri Viaggio condivisibile').waitFor();
+    await link(B, 'Apri Secondo invito').waitFor();
+    assert.equal(await link(B, 'Apri Archivio riservato').count(), 0);
+
+    const id = shared.split('/').at(-1);
+    await openRoute(B, shared + '/documents');
+    const fileLink = name => B.getByRole('link', { name: new RegExp(name, 'u') });
+    await B.waitForFunction(() => navigator.serviceWorker.controller);
+    await guest.context.setOffline(true);
+    for (const [name, expected] of [['Avviso.txt', '<script>window.unsafe = true</script>'], ['Righe.csv', 'Roma; centro'],
+      ['Lettera.docx', 'Documento Word sintetico'], ['Conti.xlsx', 'Primo valore'], [pdf.name, 'Pagina 1 di 2']]) {
+      await fileLink(name).click();
+      const box = B.getByRole('dialog', { name });
+      await byText(box, expected).waitFor(waitOptions);
+      await box.getByText(/Disponibile offline/).waitFor(waitOptions);
+      if (name === 'Conti.xlsx') {
+        await box.getByLabel('Foglio').selectOption({ label: 'Secondo' });
+        await byText(box, 'Secondo valore').waitFor();
+      }
+      if (name === pdf.name) {
+        await button(box, 'Aumenta zoom PDF').click();
+        await byText(box, '125%').waitFor();
+      }
+      await button(box, 'Chiudi').click();
+    }
+    assert.equal(await B.evaluate(() => window.unsafe), undefined);
+    await upload(B, { name: 'SenzaEstensione', mimeType: 'application/octet-stream', buffer: Buffer.from('Test da invitato') });
+    await B.evaluate(async id => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const { record, newItem } = await import('./src/model.js');
+      const db = await openDatabase();
+      try {
+        const repo = createRepository(db);
+        const category = (await repo.snapshot()).categories.find(row => row.tripId === id);
+        await repo.saveNote(record({ tripId: id, text: 'Nota ospite offline' }), true);
+        await repo.saveItem(newItem(id, category.id, { title: 'Tappa e spesa ospite', itinerary: true, cost: { amount: 1250, paid: 1250, currency: 'EUR' } }), { creating: true });
+        let denied = false;
+        try { await repo.deleteTrip(id); } catch { denied = true; }
+        if (!denied) throw new Error('Un invitato ha eliminato il viaggio.');
+      } finally { db.close(); }
+    }, id);
+    await guest.context.setOffline(false);
+    await awake(B);
+    await B.waitForFunction(async id => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const db = await openDatabase();
+      try { return (await createRepository(db).sync.queued(id)).length === 0; }
+      finally { db.close(); }
+    }, id);
+    await awake(A);
+    await A.waitForFunction(async () => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const db = await openDatabase();
+      try {
+        const data = await createRepository(db).snapshot();
+        return data.notes.some(row => row.text === 'Nota ospite offline') &&
+          data.items.some(row => row.title === 'Tappa e spesa ospite' && row.itinerary && row.cost.amount === 1250) &&
+          data.files.some(row => row.name === 'SenzaEstensione');
+      } finally { db.close(); }
+    });
+
+    await openRoute(A, shared);
+    await button(A, 'Condividi viaggio').click();
+    await A.getByLabel('Link di invito').waitFor();
+    await button(A.getByRole('dialog', { name: 'Condividi viaggio' }), 'Revoca accessi').click();
+    await button(A.getByRole('dialog', { name: 'Revocare gli accessi?' }), 'Revoca accessi').click();
+    await button(A, 'Genera link').waitFor();
+    await awake(B);
+    await B.waitForFunction(async id => {
+      const { openDatabase, createRepository } = await import('./src/db.js');
+      const db = await openDatabase();
+      try { return (await createRepository(db).sync.guests()).some(guest => guest.trip === id && guest.revoked); }
+      finally { db.close(); }
+    }, id);
+    await B.goto(first);
+    await button(B, 'Accetta viaggio').click();
+    await byText(B, 'Il link di accesso al viaggio è stato revocato.').waitFor();
+    assert.deepEqual(owner.errors, []);
+    assert.deepEqual(guest.errors, []);
+  } finally { await Promise.all([owner.context.close(), guest.context.close()]); await release.close(); }
+});
+
 test('Edge · Avvio locale con lettura Sync sospesa e Google Identity Services non disponibile', { timeout: 40_000 }, async () => {
   const { context, page, errors } = await setup(390);
   let googleRequests = 0;
@@ -1479,7 +1643,7 @@ test('Edge · Diagnostica per un modulo assente e compatibilità della shell 2.0
   } finally { await context.close(); }
 });
 
-for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99'], ['2.0.2', 'd03b1eb']]) {
+for (const [previous, baseline] of [['1.0.2', '19555ad4f3c18dd6eca59d931ce199e8d0ccea2a'], ['2.0.1', '9898b99'], ['2.0.2', 'd03b1eb'], ['2.1.0', '1df43ce']]) {
   test('Edge · Aggiornamento reale da ' + previous + ', record, coda e asset ufficiali offline', { timeout: 75_000 },
     () => verifyUpgrade(previous, baseline));
 }
@@ -1556,7 +1720,7 @@ async function verifyUpgrade(previous, baseline) {
       await blocker.close();
     }
     await heading(page, 'I miei viaggi');
-    assert.equal(await versionShown(), '2.1.0');
+    assert.equal(await versionShown(), '2.2.0');
     await context.setOffline(true);
     await page.reload();
     await heading(page, 'I miei viaggi');

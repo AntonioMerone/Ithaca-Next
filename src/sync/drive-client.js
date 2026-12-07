@@ -11,6 +11,8 @@ export const validDriveId = value => typeof value === 'string' && /^[A-Za-z0-9_-
 export class DriveError extends Error {
   constructor(status, reason = '', retryAfter = 0, request = '') {
     super(reason === 'deviceNotAuthorized' ? 'L’autorizzazione di questo dispositivo è stata revocata. Inserisci il codice Ithaca.'
+      : reason === 'inviteRevoked' ? 'Il link di accesso al viaggio è stato revocato.'
+      : reason === 'invitationsUnavailable' ? 'Il servizio inviti non è disponibile.'
       : reason === 'administratorAuthorizationRequired' || reason === 'googleAccountMismatch' ? 'L’amministratore deve verificare l’autorizzazione dell’archivio ufficiale.'
       : reason === 'gatewayNotConfigured' ? 'Il servizio dell’archivio ufficiale non è ancora configurato.'
       : status === 401 ? 'L’autorizzazione Google è scaduta o è stata revocata. Ricollega Google Drive.'

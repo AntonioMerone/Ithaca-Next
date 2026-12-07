@@ -7,6 +7,7 @@ export function withQuery(path, values) {
 }
 
 export function readRoute(hash) {
+  if (hash.startsWith('#invite=')) hash = '#/invite?token=' + encodeURIComponent(hash.slice(8));
   const raw = hash.startsWith('#/') ? hash.slice(1) : '/';
   const [path, ...query] = raw.split('?');
   let parts;

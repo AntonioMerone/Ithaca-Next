@@ -1,4 +1,30 @@
-# Report di consegna Ithaca Next 2.1.0 — Archivio ufficiale Google Drive
+# Report di consegna Ithaca Next 2.2.0
+
+## Sincronizzazione e causa del blocco
+
+La copia pubblicata su GitHub Pages aveva `officialEndpoint` vuoto, quindi l’archivio ufficiale non riceveva le modifiche locali. Il Worker rispondeva HTTP 503. Con la stessa autorizzazione Google, il rinnovo diretto funzionava, mentre il runtime Cloudflare rifiutava `redirect: 'error'` alla data di compatibilità configurata. La 2.2.0 imposta l’endpoint ufficiale e usa redirect manuali lato Worker, senza inoltrare segreti o seguire redirect. Per gli upload a blocchi il Worker può rispondere HTTP 202 durante la ripresa, che il client interpreta come l’HTTP 308 previsto dal protocollo Drive. [Compatibilità dei redirect Cloudflare](https://developers.cloudflare.com/changelog/post/2026-11-28-fetch-redirect-error/) · [Upload resumable di Google Drive](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
+
+La coda IndexedDB, il registro `_sync`, gli ID e le impronte SHA-256 sono riutilizzati. Alla prima associazione, la coda include anche gli allegati già salvati sul dispositivo. I file vengono caricati in `Documenti` sotto il relativo viaggio, con blocchi da 1 MiB. Si applicano le quote di archiviazione e i limiti reali di browser, Drive e Cloudflare Free. [Quote Workers](https://developers.cloudflare.com/workers/platform/limits/)
+
+## Collaborazione e anteprime
+
+- Il proprietario genera, copia, condivide e revoca il link dal Riepilogo. D1 conserva l’impronta dell’invito e il riferimento alla singola cartella. Il Worker verifica l’invito a ogni richiesta, limita gli accessi alla gerarchia di quel viaggio e respinge le operazioni che ne chiedono l’eliminazione. La revoca interrompe le richieste successive e lascia intatte le copie locali.
+- Un profilo può accettare più viaggi con inviti indipendenti. La coda dei viaggi invitati riutilizza le transazioni e le regole dei conflitti, separandosi dall’archivio personale. I log condivisi vengono letti per singolo viaggio e la frequenza e il numero di richieste restano soggetti alle quote Cloudflare Free. Il proprietario può sostituire da un altro dispositivo un link di cui non conserva più il valore.
+- Il popup mostra disponibilità, stato remoto e download dell’originale. Le anteprime di DOCX e XLSX leggono solo i dati testuali o tabellari necessari. I documenti HTML attivi e i formati legacy non supportati offrono il download diretto. I limiti di memoria delle anteprime non limitano gli allegati archiviabili.
+
+## Verifiche sull’infrastruttura reale
+
+La migrazione `0001_invites.sql` è stata applicata a D1. Il Worker esistente è stato aggiornato alla versione Cloudflare `9e7275e2-555f-4154-a76d-128930cd4490` e ha aperto la radice ITHACA già autorizzata. Con dati sintetici ha creato `Documenti` e `_sync`, caricato e riletto TXT, PDF e un file senza estensione inviato in più blocchi, verificando le SHA-256. Sono stati verificati accettazione dell’invito, esclusione di un viaggio estraneo, lettura dal lato proprietario di una nota scritta come invitato e rifiuto delle richieste dopo la revoca. Un profilo Edge isolato ha aperto il link e il TXT dalla build statica contro il vero Worker e ha salvato una nota verificata su Drive. Le sole cartelle sintetiche sono state spostate nel cestino. Il collaudo del Worker ha riutilizzato l’autorizzazione Google esistente. [Worker ufficiale](https://ithaca-next-drive.ithacamemory.workers.dev)
+
+## Verifiche automatiche e pacchetto statico
+
+- 19 prove di dominio e 26 prove Edge superate con dati sintetici. Le prove browser automatizzate simulano Google dietro il Worker. Verificano più inviti, modifiche del viaggio durante l’uso offline e invio alla riconnessione, revoca, TXT, PDF con zoom, DOCX, XLSX con più fogli e CSV. Gli aggiornamenti da 1.0.2, 2.0.1, 2.0.2 e 2.1.0 hanno conservato dati locali, file e coda dove presente.
+- La ripetizione mirata ha verificato la sincronizzazione dei documenti allegati prima del collegamento ufficiale e la convivenza di viaggi accettati tramite invito e viaggi propri impostati su **Solo memoria locale**.
+- `npm.cmd run release:static` ha generato 254 file, con 238 risorse in precache. La verifica HTTPS locale su `/Ithaca-Next/` ha controllato scope PWA, moduli SHA-256, avvio offline, `.nojekyll` ed esclusioni. I valori riservati sono assenti dal pacchetto. `.env` e `worker/.dev.vars` risultano esclusi da Git.
+
+Il frontend 2.2.0 resta da pubblicare su GitHub Pages tramite il commit e il push manuali descritti nel README. [Pubblicazione statica](README.md#pubblicazione-statica-https)
+
+## Cronologia della versione 2.1.0
 
 ## Integrazione e associazione degli archivi
 

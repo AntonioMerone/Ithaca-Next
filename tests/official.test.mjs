@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createGateway } from '../worker/index.js';
 import { createDriveClient } from '../src/sync/drive-client.js';
+import { makeOperation } from '../src/sync/operations.js';
+import { record } from '../src/model.js';
 import { folderMime, mark, pairingCode, root, simulatedOfficialDrive, workerUrl } from './official-fixture.mjs';
 
 const pairing = code => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
@@ -91,4 +93,41 @@ test('Worker ufficiale · upload a blocchi riservato al dispositivo, ripresa e v
   const illegitimate = await gateway.request('/v1/drive/v3/files', { method: 'POST', headers: auth,
     body: JSON.stringify({ id: 'outside', name: 'Sbagliato', mimeType: folderMime, parents: [docs.id], appProperties: mark('trip', 'outside') }) });
   assert.equal(illegitimate.status, 403);
+});
+
+test('Worker collaborativo · perimetro del viaggio, operazioni autorizzate e revoca persistente', async () => {
+  const gateway = simulatedOfficialDrive();
+  const owner = await paired(gateway);
+  const send = (path, headers, method = 'GET', body) => gateway.request('/v1' + path, { method, headers,
+    body: body && JSON.stringify(body) });
+  gateway.drive.seed({ id: 'public-folder', name: 'Condiviso', mimeType: folderMime, parents: [root], appProperties: mark('trip', 'allowed') });
+  gateway.drive.seed({ id: 'private-folder', name: 'Riservato', mimeType: folderMime, parents: [root], appProperties: mark('trip', 'denied') });
+  gateway.drive.seed({ id: 'operations-folder', name: '_sync', mimeType: folderMime, parents: ['public-folder'], appProperties: mark('operations', 'allowed') });
+  const issue = async () => (await (await send('/invite/allowed', owner, 'POST', { folder: 'public-folder' })).json()).token;
+  const token = await issue();
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  const guest = { Authorization: 'Bearer IthacaInvite.' + token };
+  assert.deepEqual(await (await send('/invite/accept', guest, 'POST')).json(), { trip: 'allowed', root });
+  assert.equal((await send('/drive/v3/files/public-folder', guest)).status, 200);
+  assert.equal((await send('/drive/v3/files/private-folder', guest)).status, 404);
+  assert.equal((await send('/drive/v3/files/' + root, guest)).status, 404);
+  assert.equal((await send('/drive/v3/changes/startPageToken', guest)).status, 403);
+  assert.equal((await send('/invite/allowed', guest, 'DELETE')).status, 403);
+  const before = { ...record({ name: 'Condiviso', startDate: null, endDate: null, color: 'terra' }), id: 'allowed' };
+  const operation = makeOperation('synthetic-device', 'allowed', [{ store: 'trips', id: 'allowed', before,
+    after: { ...before, name: 'Aggiornato' }, parents: [] }]);
+  const metadata = { id: 'write-one', name: operation.id + '.json', mimeType: 'application/json', parents: ['operations-folder'],
+    appProperties: mark('operation', 'allowed', { logical: operation.id }) };
+  const deletion = { ...operation, events: [{ ...operation.events[0], after: null }] };
+  assert.equal((await send('/guest-operation', guest, 'POST', { metadata, operation: deletion })).status, 403);
+  assert.equal((await send('/guest-operation', guest, 'POST', { metadata, operation })).status, 200);
+  assert.equal((await send('/guest-operation', guest, 'POST', { metadata, operation })).status, 200);
+  assert.deepEqual(await (await send('/drive/v3/files/write-one?alt=media', guest)).json(), operation);
+  const replacement = await issue();
+  assert.notEqual(replacement, token);
+  const restarted = createGateway(gateway.env, gateway.drive.fetch);
+  const old = await restarted(new Request(workerUrl + '/v1/drive/v3/files/public-folder', { headers: { ...guest, Origin: gateway.env.APP_ORIGIN } }));
+  assert.equal(old.status, 401);
+  assert.equal((await send('/invite/allowed', owner, 'DELETE')).status, 200);
+  assert.equal((await send('/drive/v3/files/public-folder', { Authorization: 'Bearer IthacaInvite.' + replacement })).status, 401);
 });

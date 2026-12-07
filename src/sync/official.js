@@ -34,13 +34,62 @@ export function usableDevice(device) {
     validDriveId(device.root) && validDriveId(device.account?.id);
 }
 
-export function officialDriveClient(device, options = {}) {
-  const origin = officialOrigin();
-  requireValue(usableDevice(device), 'Autorizza il dispositivo per usare l’archivio ufficiale.');
-  return createDriveClient(device.token, { ...options, transport(url, args) {
+function gatewayTransport(origin) {
+  return async (url, args) => {
     // The Drive client uses a virtual Google address for both API paths and upload tickets.
     requireValue(url.origin === 'https://www.googleapis.com', 'Indirizzo Drive non valido.');
     const target = new URL('/v1' + url.pathname + url.search, origin);
-    return fetch(target, args);
-  } });
+    if (args.method !== 'PUT') return fetch(target, args);
+    const response = await fetch(target, { ...args, headers: { ...args.headers, 'X-Ithaca-Upload-Status': '202' } });
+    // Keep Google Drive's resume status inside the client, outside browser redirect handling.
+    return response.status === 202 ? new Response(null, { status: 308, headers: response.headers }) : response;
+  };
+}
+
+export function officialDriveClient(device, options = {}) {
+  const origin = officialOrigin();
+  requireValue(usableDevice(device), 'Autorizza il dispositivo per usare l’archivio ufficiale.');
+  return createDriveClient(device.token, { ...options, transport: gatewayTransport(origin) });
+}
+
+const invitePattern = /^[A-Za-z0-9_-]{43}$/;
+export const invitationCredential = token => 'IthacaInvite.' + token;
+
+async function workerRequest(token, path, { method = 'GET', body, signal } = {}) {
+  const timeout = AbortSignal.timeout(45_000);
+  const requestSignal = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
+  let response;
+  try {
+    response = await fetch(officialOrigin() + '/v1' + path, { method, credentials: 'omit', cache: 'no-store', redirect: 'error',
+      headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body && JSON.stringify(body), signal: requestSignal });
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason;
+    throw new DriveError(0);
+  }
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw new DriveError(response.status, value?.error?.errors?.[0]?.reason, 0, method + ' invito Ithaca');
+  return value;
+}
+
+export async function acceptInvitation(token) {
+  requireValue(invitePattern.test(token ?? ''), 'Il link di invito non è valido.');
+  const value = await workerRequest(invitationCredential(token), '/invite/accept', { method: 'POST' });
+  requireValue(validDriveId(value?.root) && validDriveId(value?.trip), 'L’invito non identifica un viaggio valido.');
+  return { ...value, token, origin: officialOrigin() };
+}
+
+export const manageInvitation = (device, trip, method = 'GET', folder) =>
+  workerRequest(device.token, '/invite/' + encodeURIComponent(trip), { method, body: folder && { folder } });
+export const ownerInvitations = (device, signal) => workerRequest(device.token, '/invites', { signal });
+
+export function guestDriveClient(guest, options = {}) {
+  requireValue(guest.origin === officialOrigin(), 'Il servizio dell’invito non è disponibile.');
+  const token = invitationCredential(guest.token);
+  const drive = createDriveClient(token, { ...options, transport: gatewayTransport(guest.origin) });
+  return { ...drive, async upload(metadata, blob, progress) {
+    if (metadata.appProperties.kind !== 'operation') return drive.upload(metadata, blob, progress);
+    return workerRequest(token, '/guest-operation', { method: 'POST', signal: options.signal,
+      body: { metadata, operation: JSON.parse(await blob.text()) } });
+  } };
 }

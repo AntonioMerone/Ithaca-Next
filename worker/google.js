@@ -13,20 +13,28 @@ export function googleClient(env, fetcher) {
   function token() {
     if (current?.until > Date.now()) return Promise.resolve(current);
     renewing ??= (async () => {
-      const answer = await fetcher('https://oauth2.googleapis.com/token', {
-        method: 'POST', redirect: 'error', body: new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID,
-          client_secret: env.GOOGLE_CLIENT_SECRET, refresh_token: env.GOOGLE_REFRESH_TOKEN, grant_type: 'refresh_token' })
-      });
-      const details = await answer.json();
-      if (!answer.ok) throw new GatewayError(503, answer.status < 500 && answer.status !== 429 ? 'administratorAuthorizationRequired' : 'googleUnavailable');
+      const body = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET,
+        refresh_token: env.GOOGLE_REFRESH_TOKEN, grant_type: 'refresh_token' }).toString();
+      let answer;
+      try {
+        answer = await fetcher('https://oauth2.googleapis.com/token', { method: 'POST', redirect: 'manual',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      } catch { throw new GatewayError(503, 'googleOAuthConnectionFailed'); }
+      const details = await answer.json().catch(() => null);
+      check(details, 503, 'googleOAuthInvalidResponse');
+      if (!answer.ok) throw new GatewayError(503, answer.status < 500 && answer.status !== 429 ? 'administratorAuthorizationRequired' : 'googleOAuthUnavailable');
       const scope = details.scope?.split(/\s+/).filter(Boolean);
       const lifetime = Number(details.expires_in);
       check(typeof details.access_token === 'string' && details.access_token && Number.isFinite(lifetime) && lifetime > 0 &&
         (!scope || scope.length === 1 && scope[0] === driveScope), 503, 'administratorAuthorizationRequired');
-      const about = await fetcher(googleOrigin + '/drive/v3/about?fields=user(permissionId,emailAddress),storageQuota(limit,usage)',
-        { redirect: 'error', headers: { Authorization: 'Bearer ' + details.access_token } });
-      check(about.ok, 503, about.status === 401 ? 'administratorAuthorizationRequired' : 'googleUnavailable');
-      const identity = await about.json();
+      let about;
+      try {
+        about = await fetcher(googleOrigin + '/drive/v3/about?fields=user(permissionId,emailAddress),storageQuota(limit,usage)',
+          { redirect: 'manual', headers: { Authorization: 'Bearer ' + details.access_token } });
+      } catch { throw new GatewayError(503, 'googleIdentityConnectionFailed'); }
+      check(about.ok, 503, about.status === 401 ? 'administratorAuthorizationRequired' : 'googleIdentityUnavailable');
+      const identity = await about.json().catch(() => null);
+      check(identity, 503, 'googleIdentityInvalidResponse');
       check(identity.user?.permissionId === env.GOOGLE_ACCOUNT_ID, 503, 'googleAccountMismatch');
       current = { access: details.access_token, until: Date.now() + Math.max(0, lifetime - 60) * 1000, identity };
       return current;

@@ -43,12 +43,13 @@ try {
       return [response.status, response.headers.get('content-type')];
     }));
     const cached = (await Promise.all((await caches.keys()).map(async key => (await (await caches.open(key)).keys()).map(resource => resource.url)))).flat();
-    return { scope: reg.scope, statuses, version, oauthOrigin: config.origin, cached, failurePaths };
+    return { scope: reg.scope, statuses, version, oauthOrigin: config.origin, officialEndpoint: config.officialEndpoint, cached, failurePaths };
   });
   assert.equal(checks.scope, server.url);
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(checks.version, version);
   assert.equal(checks.oauthOrigin, 'https://antoniomerone.github.io');
+  assert.equal(checks.officialEndpoint, 'https://ithaca-next-drive.ithacamemory.workers.dev');
   assert.ok(checks.cached.every(url => url.startsWith(checks.scope)));
   assert.deepEqual(checks.statuses.map(([status]) => status), [200, 200, 200, 200, 404, 404, 404, 404, 404, 404]);
   assert.match(checks.statuses[0][1], /^application\/manifest\+json/);
@@ -69,7 +70,7 @@ try {
   await page.evaluate(() => { location.hash = '/settings/drive'; });
   await page.getByRole('heading', { name: 'Google Drive e sincronizzazione', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Collega Google Drive', exact: true }).count(), 0);
-  await page.getByText('Archivio ufficiale non ancora configurato', { exact: true }).waitFor();
+  await page.getByText('Autorizza il dispositivo', { exact: true }).waitFor();
   console.log('Distribuzione HTTPS locale verificata su ' + mount + ' (' + count + ' file): .nojekyll, moduli SHA-256, scope PWA, esclusioni e avvio offline.');
 } finally {
   await browser?.close();

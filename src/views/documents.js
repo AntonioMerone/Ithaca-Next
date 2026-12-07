@@ -3,15 +3,23 @@ import { baseMime, binaryMime, clean, optional, limits, requireValue, inspectFil
 import { matches } from '../projections.js';
 import { prepareFiles, download, fileName, shareableFile } from '../files.js';
 import { infoUrl } from './trips.js';
+import { documentContent } from './document-content.js';
 import { el, icon, action, nav, title, sectionTitle, muted, empty, input, select, field, submit, line, list,
   toolbar, humanSize, countLabel, join, menu, menuButton, form, confirmAction, dialog, chips } from '../ui.js';
 
-const previewMime = item => baseMime(item.mime) !== binaryMime ? baseMime(item.mime) : previewMimeForName(item.originalName || item.name) ?? binaryMime;
+const mediaTypes = { gif: 'image/gif', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg',
+  flac: 'audio/flac', mp4: 'video/mp4', webm: 'video/webm' };
+const extensionOf = name => /\.([a-z0-9]{1,12})$/i.exec(name)?.[1]?.toLowerCase();
+const previewMime = item => {
+  if (baseMime(item.mime) !== binaryMime) return baseMime(item.mime);
+  const name = item.originalName || item.name;
+  return previewMimeForName(name) ?? mediaTypes[extensionOf(name)] ?? binaryMime;
+};
 const pdf = item => previewMime(item) === 'application/pdf';
 const image = item => previewMime(item).startsWith('image/');
 export const documentType = file => {
   const mime = previewMime(file);
-  const extension = /\.([a-z0-9]{1,12})$/i.exec(file.originalName || file.name)?.[1];
+  const extension = extensionOf(file.originalName || file.name);
   return pdf(file) ? 'PDF' : image(file) ? mime.split('/')[1].toUpperCase() : extension?.toUpperCase() ?? (mime === binaryMime ? 'File' : mime);
 };
 const fileInfo = file => join(documentType(file), humanSize(file.size));
@@ -161,6 +169,16 @@ async function renderPdf(ctx, blob, target) {
   const pageNumber = input('page', '1', { type: 'number', min: 1, max: doc.numPages, 'aria-label': 'Numero pagina PDF' });
   const previous = action(null, () => draw(page - 1), { class: 'icon-button', icon: 'arrow', ariaLabel: 'Pagina precedente' });
   const next = action(null, () => draw(page + 1), { class: 'icon-button', icon: 'right', ariaLabel: 'Pagina successiva' });
+  let zoom = 1;
+  const zoomLabel = el('span', { 'aria-live': 'polite' }, '100%');
+  const changeZoom = value => {
+    zoom = Math.min(2.5, Math.max(0.75, zoom + value));
+    zoomLabel.textContent = Math.round(zoom * 100) + '%';
+    canvas.style.width = zoom * 100 + '%';
+    return draw(page);
+  };
+  const zoomControls = toolbar(action('−', () => changeZoom(-0.25), { ariaLabel: 'Riduci zoom PDF' }), zoomLabel,
+    action('+', () => changeZoom(0.25), { ariaLabel: 'Aumenta zoom PDF' }));
   const controls = doc.numPages > 1 ? form(async values => draw(Number(values.get('page'))),
     toolbar(previous, pageNumber, el('span', {}, '/ ' + doc.numPages), submit('Vai'), next)) : null;
   const pageView = el('div', { class: 'pdf-sheet' }, canvas);
@@ -180,7 +198,8 @@ async function renderPdf(ctx, blob, target) {
       const sheet = await doc.getPage(page);
       if (id !== drawId || !ctx.active()) return;
       const natural = sheet.getViewport({ scale: 1 });
-      const scale = Math.min(2.6, 1800 / natural.width, 2200 / natural.height, Math.max(640, pageView.clientWidth * devicePixelRatio) / natural.width);
+      const scale = Math.min(3, 2400 / natural.width, 2900 / natural.height,
+        Math.max(640, pageView.clientWidth * devicePixelRatio * zoom) / natural.width);
       const viewport = sheet.getViewport({ scale });
       canvas.width = Math.ceil(viewport.width);
       canvas.height = Math.ceil(viewport.height);
@@ -192,31 +211,45 @@ async function renderPdf(ctx, blob, target) {
       status.textContent = 'Anteprima non disponibile per questa pagina. Puoi esportare il file originale.';
     }
   }
-  target.replaceChildren(...[controls, status, pageView].filter(Boolean));
+  target.replaceChildren(...[controls, zoomControls, status, pageView].filter(Boolean));
   await draw(1);
 }
 
 export function viewer(ctx, file) {
   const preview = el('div', { class: 'panel preview', 'aria-label': 'Anteprima documento' }, muted('Apertura del file…'));
   const buttons = toolbar();
+  const availability = el('p', { class: 'muted', role: 'status' }, 'Verifica della disponibilità…');
   const item = ctx.data.item(file.itemId);
   const removeLocal = menuButton('Rimuovi solo la copia locale', () => ctx.run(async () => {
     if (await confirmAction('Rimuovere la copia locale?', 'Potrai scaricare nuovamente il documento da Drive.', 'Rimuovi copia locale')) await ctx.sync.evict(file.id);
   }));
   removeLocal.hidden = true;
-  ctx.repo.getBlob(file.id).then(async blob => {
+  const box = dialog(file.name, el('div', { class: 'stack' }, muted(join(ctx.trip.name, fileInfo(file))), availability,
+    toolbar(menu('Menu documento', [menuButton('Rinomina o collega', () => editFile(ctx, file)), removeLocal,
+      menuButton('Elimina documento', () => removeFile(ctx, file, () => box.close()), true)]),
+      item && nav('Apri informazione: ' + item.title, infoUrl(item.tripId, item.id), { class: 'text-link' })), buttons, preview));
+  box.classList.add('document-dialog');
+  let leaving = false;
+  box.addEventListener('close', () => { if (!leaving && ctx.active()) ctx.back(tripPath(ctx.trip.id, 'documents')); }, { once: true });
+  ctx.cleanup(() => { leaving = true; if (box.open) box.close(); });
+  Promise.all([ctx.repo.getBlob(file.id), ctx.repo.sync.asset(file.id)]).then(async ([blob, asset]) => {
     if (!ctx.active()) return;
+    const shared = ctx.sync.shared(file.tripId);
+    const revoked = ctx.sync.guest(file.tripId)?.revoked;
+    availability.textContent = join(blob ? 'Disponibile offline' : 'Copia locale assente', revoked ? 'Accesso remoto revocato' :
+      asset ? 'Confermato su Drive' : shared ? 'In attesa di sincronizzazione' : 'Archivio locale');
     if (!blob) {
-      const shared = ctx.sync.shared(file.tripId);
       preview.replaceChildren(...[muted(shared ? navigator.onLine ? 'Il documento deve essere scaricato da Google Drive.' : 'Il documento deve essere scaricato. Torna online per aprirlo.' : 'Il file originale non è disponibile.'),
-        shared && navigator.onLine && action('Scarica documento', () => ctx.run(async () => {
+        shared && navigator.onLine && !revoked && action('Scarica documento', () => ctx.run(async () => {
           preview.replaceChildren(muted('Download in corso…'));
           try { await ctx.sync.download(file.id); if (ctx.active()) ctx.redraw(); }
           catch (error) { if (ctx.active()) { ctx.redraw(); ctx.toast(ctx.formError(error).message); } }
         }), { class: 'primary', icon: 'download' })].filter(Boolean));
+      buttons.append(action('Scarica originale', () => ctx.run(async () => download(await ctx.sync.download(file.id), fileName(file))),
+        { attrs: { disabled: !asset || !navigator.onLine || Boolean(revoked) }, icon: 'download' }));
       return;
     }
-    if (ctx.sync.shared(file.tripId) && await ctx.repo.sync.asset(file.id)) removeLocal.hidden = false;
+    if (shared && asset && !revoked) removeLocal.hidden = false;
     if (!ctx.active()) return;
     const name = fileName(file);
     buttons.prepend(action('Scarica originale', () => ctx.run(() => download(blob, name)), { class: 'primary', icon: 'download' }));
@@ -229,7 +262,10 @@ export function viewer(ctx, file) {
     }
     const declared = baseMime(file.mime);
     let mime = previewMime(file);
-    if (mime !== declared && !await inspectFile(blob, mime)) mime = declared;
+    if (mime !== declared && (mime === 'application/pdf' || mime.startsWith('image/'))) {
+      const verified = mime === 'image/gif' ? /^GIF8[79]a$/.test(await blob.slice(0, 6).text()) : await inspectFile(blob, mime);
+      if (!verified) mime = declared;
+    }
     if (!ctx.active()) return;
     if (mime === 'application/pdf') { await renderPdf(ctx, blob, preview); return; }
     const fallback = () => preview.replaceChildren(muted(file.mime), muted('Anteprima non disponibile. Scarica o condividi l’originale per aprirlo con un’app del dispositivo.'));
@@ -237,16 +273,16 @@ export function viewer(ctx, file) {
     if (mime.startsWith('image/') && !mime.endsWith('+xml')) media = el('img', { alt: file.name, class: 'document-image' });
     if (mime.startsWith('audio/') || mime.startsWith('video/')) {
       const element = el(mime.split('/')[0], { controls: true, preload: 'metadata', class: 'document-image', 'aria-label': file.name });
-      if (element.canPlayType(file.mime)) media = element;
+      if (element.canPlayType(mime)) media = element;
     }
-    if (!media) { fallback(); return; }
+    if (!media) {
+      const content = await documentContent(file, blob, mime);
+      if (ctx.active()) { if (content) preview.replaceChildren(content); else fallback(); }
+      return;
+    }
     media.addEventListener('error', fallback, { once: true });
     media.src = ctx.objectURL(mime === declared ? blob : blob.slice(0, blob.size, mime));
     preview.replaceChildren(media);
   }).catch(() => { if (ctx.active()) preview.replaceChildren(muted('Anteprima non disponibile. Esporta il file originale per aprirlo sul dispositivo.')); });
-  return [file.name, el('div', { class: 'stack' }, title(file.name, join(ctx.trip.name, fileInfo(file)),
-    menu('Menu documento', [menuButton('Rinomina o collega', () => editFile(ctx, file)),
-      removeLocal,
-      menuButton('Elimina documento', () => removeFile(ctx, file, () => ctx.back(tripPath(ctx.trip.id, 'documents'))), true)])),
-  buttons, item && nav('Apri informazione: ' + item.title, infoUrl(item.tripId, item.id), { class: 'text-link' }), preview)];
+  return [file.name, documents(ctx)[1]];
 }

@@ -14,6 +14,8 @@ export function createSyncStorage(transact, stores, changed) {
   const read = (names, fn) => transact(names, 'readonly', fn);
   const write = fn => transact(stores, 'readwrite', fn);
   const state = t => t.get('syncState', 'binding');
+  const guestState = (t, id) => t.get('syncState', 'guest/' + id);
+  const guestRows = async t => (await t.all('syncState')).filter(row => row.id.startsWith('guest/'));
   const history = (t, tripId) => t.by('syncLog', 'tripId', tripId);
   const uploadMark = (id, assetId) => id + '/' + assetId;
 
@@ -122,7 +124,7 @@ export function createSyncStorage(transact, stores, changed) {
     requireValue(!await state(t), 'Questo archivio è già associato a Google Drive.');
     const binding = { id: 'binding', device: newId(), enabled: true, automatic: true, downloads: true, ...value };
     await t.add('syncState', binding);
-    for (const row of await t.all('trips')) await stageTrip(t, binding, row.id);
+    for (const row of await t.all('trips')) if (!await guestState(t, row.id)) await stageTrip(t, binding, row.id);
   }
 
   return {
@@ -156,7 +158,7 @@ export function createSyncStorage(transact, stores, changed) {
           for (const event of staged.values()) {
             if (!event.before && !event.after || equal(fields(event.before), fields(event.after))) continue;
             const tripId = tripOf(event.store, event.after ?? event.before);
-            if (importing) { pending.add(tripId); continue; }
+            if (importing) { if (binding) pending.add(tripId); continue; }
             if (pending.has(tripId)) {
               if (event.store === 'trips' && !event.after) pending.delete(tripId);
               continue;
@@ -166,13 +168,54 @@ export function createSyncStorage(transact, stores, changed) {
           }
           await t.put('syncState', { id: 'imports', value: [...pending] });
           for (const [tripId, events] of groups) {
+            const guest = await guestState(t, tripId);
+            requireValue(!guest || !events.some(event => event.store === 'trips' && !event.after),
+              'Solo il proprietario può eliminare il viaggio condiviso.');
+            const target = guest?.value ?? binding;
+            if (!target) continue;
             const saved = events.filter(event => !event.parents && event.after).map(event => event.after);
-            await append(t, binding, tripId, events, saved);
+            await append(t, target, tripId, events, saved);
           }
         }
       };
     },
     binding: () => read(['syncState'], state),
+    guests: () => read(['syncState'], async t => (await guestRows(t)).map(row => row.value)),
+    async joinGuest(value) {
+      await write(async t => {
+        const old = (await guestState(t, value.trip))?.value;
+        requireValue(old ? old.root === value.root : !await t.get('trips', value.trip) && !(await history(t, value.trip)).length,
+          'Il viaggio è già presente in un altro archivio di questo dispositivo.');
+        await t.put('syncState', { id: 'guest/' + value.trip, value: { ...value, device: old?.device ?? newId() } });
+      });
+      changed();
+    },
+    async revokeGuest(guest) {
+      await write(async t => {
+        const id = 'guest/' + guest.trip;
+        const current = (await guestState(t, guest.trip))?.value;
+        if (current?.token === guest.token) await t.put('syncState', { id, value: { ...current, revoked: true } });
+      });
+      changed();
+    },
+    ownerInvites: () => read(['syncState'], async t => (await t.all('syncState'))
+      .filter(row => row.id.startsWith('owner-invite/')).map(row => row.value)),
+    async saveOwnerInvite(trip, invite) {
+      await write(t => invite ? t.put('syncState', { id: 'owner-invite/' + trip, value: { trip, ...invite } }) :
+        t.remove('syncState', 'owner-invite/' + trip));
+      changed();
+    },
+    async refreshOwnerInvites(values) {
+      await write(async t => {
+        const incoming = new Map(values.map(value => [value.trip, value]));
+        for (const row of await t.all('syncState')) {
+          if (!row.id.startsWith('owner-invite/')) continue;
+          if (incoming.get(row.value.trip)?.revision === row.value.revision) incoming.delete(row.value.trip);
+          else await t.remove('syncState', row.id);
+        }
+        for (const value of incoming.values()) await t.put('syncState', { id: 'owner-invite/' + value.trip, value });
+      });
+    },
     async bind(value) {
       await write(t => bindArchive(t, value));
       changed();
@@ -206,7 +249,6 @@ export function createSyncStorage(transact, stores, changed) {
     async stats() {
       return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
         const binding = await state(t);
-        if (!binding) return { binding, queue: [], conflicts: [], missing: [], trips: [], documents: [], imports: [], waiting: 0 };
         const [queue, conflicts, assets, trips, imports, states, files, covers] = await Promise.all([
           t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState'),
           t.all('files'), t.all('covers')
@@ -225,10 +267,11 @@ export function createSyncStorage(transact, stores, changed) {
         for (const cover of covers) if (confirmed.has(cover.id) && !await t.has('blobs', cover.id)) missing.push(cover.id);
         const documents = [...inTrip.values()];
         for (const doc of documents) {
-          const link = await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
+          const link = binding && await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
           if (link?.confirmed) doc.folder = link.remoteId;
         }
-        const waiting = states.filter(row => row.id.startsWith('waiting/')).reduce((sum, row) => sum + row.value, 0);
+        const guestIds = new Set(states.filter(row => row.id.startsWith('guest/')).map(row => row.value.trip));
+        const waiting = states.filter(row => row.id.startsWith('waiting/') && !guestIds.has(row.id.slice(8))).reduce((sum, row) => sum + row.value, 0);
         return { binding, queue, conflicts, missing, trips, documents, imports: imports?.value ?? [], waiting };
       });
     },
@@ -255,7 +298,11 @@ export function createSyncStorage(transact, stores, changed) {
     trip: id => read(['trips'], t => t.get('trips', id)),
     lastTripName: id => read(['syncLog'], async t => projectTrip(await history(t, id)).states.get(rowKey('trips', id))?.original?.name),
     operation: id => read(['syncLog'], t => t.get('syncLog', id)),
-    queued: () => read(['syncQueue'], async t => (await t.all('syncQueue')).sort((a, b) => a.sequence - b.sequence)),
+    queued: trip => read(['syncQueue', 'syncState'], async t => {
+      const guests = new Set((await guestRows(t)).map(row => row.value.trip));
+      const rows = trip ? await t.by('syncQueue', 'tripId', trip) : (await t.all('syncQueue')).filter(row => !guests.has(row.tripId));
+      return rows.sort((a, b) => a.sequence - b.sequence);
+    }),
     link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
     saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
     async receive(op, queueAck = false) {
@@ -309,7 +356,8 @@ export function createSyncStorage(transact, stores, changed) {
     },
     async resolve(conflict, variant) {
       await write(async t => {
-        const binding = await state(t);
+        const guest = await guestState(t, conflict.tripId);
+        const binding = guest?.value ?? await state(t);
         requireValue(binding && equal(await t.get('syncConflicts', conflict.id), conflict), 'Il conflitto è cambiato. Aprilo di nuovo.');
         const [store, id] = conflict.key.split('/');
         const projected = projectTrip(await history(t, conflict.tripId));
@@ -334,6 +382,7 @@ export function createSyncStorage(transact, stores, changed) {
           if (variantValue === undefined) delete after[conflict.field];
           events.push({ store, id, before, after, resolve: [conflict.field] });
         }
+        requireValue(!guest || !events.some(event => event.store === 'trips' && !event.after), 'Solo il proprietario può eliminare il viaggio condiviso.');
         await append(t, binding, conflict.tripId, events);
       });
       changed();

@@ -116,7 +116,7 @@ export function createArchive(drive, storage, root, account) {
         await storage.saveLink(layout, target, true);
       }
     },
-    listOperations: () => drive.list(query(tags('operation', scope))),
+    listOperations: trip => drive.list(query(tags('operation', { ...scope, ...(trip ? { trip } : {}) }))),
     isOperation: file => marked(file, tags('operation', scope)),
     async readOperation(file) {
       requireValue(marked(file, tags('operation', scope)) && file.mimeType === 'application/json' &&

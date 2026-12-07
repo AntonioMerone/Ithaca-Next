@@ -13,6 +13,7 @@ import { settings, suggestions, backups } from './views/settings.js';
 import { setupPwa } from './pwa.js';
 import { createSyncEngine } from './sync/engine.js';
 import { driveSettings, driveIndicator } from './views/drive.js';
+import { invitationView } from './views/invites.js';
 
 const main = document.querySelector('#main');
 const header = document.querySelector('#header');
@@ -143,6 +144,7 @@ function context(route, trip, token) {
 
 function routeView(ctx, parts) {
   if (!parts.length) return home(ctx);
+  if (parts[0] === 'invite' && parts.length === 1) return invitationView(ctx);
   if (parts[0] === 'new-trip' && parts.length === 1) return tripEditor(ctx);
   if (parts[0] === 'settings') {
     if (parts.length === 1) return settings(ctx);
@@ -258,7 +260,7 @@ function startDrive() {
   const timer = setTimeout(() => console.warn('[Ithaca avvio] Stato Drive ancora in attesa'), 12_000);
   Promise.resolve().then(() => sync.start()).then(() => {
     root.dataset.ithacaSyncStartup = 'ready';
-    if (sync.current.binding && !dirty && !busyForm?.dataset.busy && !document.querySelector('dialog[open]') &&
+    if ((sync.current.binding || sync.current.guests.length) && !dirty && !busyForm?.dataset.busy && !document.querySelector('dialog[open]') &&
         !router.current.path.startsWith('/settings')) redraw();
   }).catch(error => {
     root.dataset.ithacaSyncStartup = 'failed';

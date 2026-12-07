@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { simulatedDrive } from './drive-fixture.mjs';
 import { createGateway } from '../worker/index.js';
 
@@ -10,9 +12,15 @@ export const folderMime = 'application/vnd.google-apps.folder';
 
 export function simulatedOfficialDrive(appOrigin = 'https://example.invalid') {
   const drive = simulatedDrive();
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('../worker/migrations/0001_invites.sql', import.meta.url), 'utf8'));
+  const invitations = { prepare(sql) {
+    const statement = db.prepare(sql);
+    return { all: () => ({ results: statement.all() }), bind(...args) { return { first: () => statement.get(...args), run: () => statement.run(...args) }; } };
+  } };
   const env = { APP_ORIGIN: appOrigin, ITHACA_PAIRING_HASH: createHash('sha256').update(pairingCode).digest('hex'),
     ITHACA_DEVICE_KEY: '34'.repeat(32), GOOGLE_CLIENT_SECRET: 'simulated-server-secret', GOOGLE_REFRESH_TOKEN: 'simulated-refresh',
-    GOOGLE_CLIENT_ID: 'synthetic.apps.googleusercontent.com', GOOGLE_ACCOUNT_ID: 'viaggi', GOOGLE_ARCHIVE_ID: root };
+    GOOGLE_CLIENT_ID: 'synthetic.apps.googleusercontent.com', GOOGLE_ACCOUNT_ID: 'viaggi', GOOGLE_ARCHIVE_ID: root, INVITATIONS: invitations };
   const gateway = createGateway(env, drive.fetch);
   drive.seed({ id: root, name: 'ITHACA', mimeType: folderMime, appProperties: { ithaca: 'ithaca-next-1', kind: 'archive' } });
   return {

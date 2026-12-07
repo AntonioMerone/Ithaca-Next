@@ -1,4 +1,12 @@
-# Ithaca Next 2.1.0 con Google Drive
+# Ithaca Next 2.2.0 con Google Drive
+
+Il Worker ufficiale usa `https://ithaca-next-drive.ithacamemory.workers.dev`. Gli inviti persistono nella tabella `trip_invites` del database D1 `ithaca-next-invitations`. Per aggiornamenti futuri, esegui le migrazioni prima del deploy. Il Worker conserva l’associazione con la radice ITHACA esistente e i segreti configurati.
+
+```powershell
+npx.cmd wrangler@4 d1 migrations apply INVITATIONS --remote --config worker/wrangler.toml
+npx.cmd wrangler@4 deploy --keep-vars --config worker/wrangler.toml
+npm.cmd run release:static
+```
 
 ## Attivazione dell’archivio ufficiale
 
@@ -12,11 +20,11 @@ L’amministratore autorizza una volta l’account Google dedicato. Il Worker us
    npx.cmd wrangler@4 deploy --config worker/wrangler.toml --secrets-file worker/.dev.vars
    ```
 
-4. Copia il solo URL HTTPS assegnato al Worker `.workers.dev` in `officialEndpoint` in `src/sync/config.js`, senza slash finale. Esegui `npm.cmd run release:static` e pubblica il pacchetto sul percorso GitHub Pages già in uso. L’endpoint resta vuoto finché l’amministratore non comunica l’indirizzo effettivo del Worker.
+4. Verifica che il solo URL HTTPS del Worker compaia in `officialEndpoint` in `src/sync/config.js`, senza slash finale. Rigenera il pacchetto con `npm.cmd run release:static` e pubblicalo sul percorso GitHub Pages già in uso.
 
 ### Verifica reale dopo il deploy
 
-Apri la 2.1.0 in due profili indipendenti. Nel pannello **Google Drive e sincronizzazione** usa **Autorizza e collega** con il codice Ithaca. Verifica che il secondo profilo recuperi gli stessi viaggi. Crea `ITHACA — Collaudo` e verifica tramite **Apri archivio su Google Drive** che compaiano `Documenti` e `_sync`. Carica un file sintetico superiore a 1 MiB e un formato privo di anteprima, scaricali nel secondo profilo e confronta le SHA-256. Aggiungi una nota offline, riapri la pagina, torna online e verifica che la nota arrivi una sola volta nell’altro profilo. La prima richiesta in un Worker appena avviato prova già il rinnovo tramite refresh token. Dopo la scadenza di un access token, verifica che una nuova sincronizzazione riesca senza login Google nei due profili. Conserva gli ID e gli esiti, senza condividere codice Ithaca o token.
+Apri la 2.2.0 in due profili indipendenti. Nel primo usa **Autorizza e collega** con il codice Ithaca e crea un viaggio sintetico. Verifica che contenga `Documenti` e `_sync` su Drive. Carica un TXT e un PDF, usa **Condividi viaggio** e apri il link nel secondo profilo. Verifica anteprime, originali e SHA-256. Aggiungi una nota offline dal secondo profilo, torna online e verifica che arrivi una volta nel primo. Revoca gli accessi e controlla che lo stesso link rifiuti una nuova apertura. Le copie offline già presenti rimangono accessibili.
 
 In caso di revoca da parte di Google o di cambio del segreto, ripeti l’autorizzazione amministrativa con lo stesso account e la stessa cartella, poi ridistribuisci i segreti. Se `worker/.dev.vars` viene conservato, lo script mantiene le sessioni dei dispositivi. Per revocarle tutte, ruota `ITHACA_DEVICE_KEY` sul Worker. Se il codice Ithaca è stato esposto, sostituisci anche `ITHACA_PAIRING_HASH` con l’hash di un nuovo codice casuale di 32 byte in Base64url. Il collegamento **Apri archivio** apre il sito Google Drive, dove valgono i permessi Google dell’utente. L’autorizzazione Ithaca da sola consente l’accesso tramite la PWA.
 

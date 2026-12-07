@@ -8,6 +8,15 @@ const folderLink = (id, text) => el('a', { class: 'button secondary', href: 'htt
   target: '_blank', rel: 'noopener noreferrer' }, text);
 
 function label(status, tripId) {
+  const guest = status.guests.find(entry => entry.trip === tripId);
+  if (guest) {
+    if (guest.revoked) return 'Accesso remoto revocato';
+    if (!status.online) return 'Offline · modifiche salvate sul dispositivo';
+    if (status.guestErrors[tripId]) return 'Sincronizzazione del viaggio da verificare';
+    if (status.conflicts.some(row => row.tripId === tripId)) return 'Modifiche da riconciliare';
+    if (status.queue.some(row => row.tripId === tripId)) return 'Modifiche in attesa';
+    return 'Viaggio condiviso';
+  }
   if (status.mode === 'local') return 'Solo memoria locale';
   if (status.mode === 'official' && !status.officialConfigured) return 'Archivio ufficiale non ancora configurato';
   if (status.mode === 'official' && !status.authorized) return 'Autorizza il dispositivo';
@@ -25,7 +34,8 @@ function label(status, tripId) {
 export function driveIndicator(ctx, tripId) {
   const link = nav(null, place, { class: 'button icon-button', icon: 'cloud' });
   ctx.cleanup(ctx.sync.subscribe(status => {
-    link.hidden = !status.binding || status.mode === 'local' || Boolean(tripId && status.imports.includes(tripId));
+    const guest = status.guests.some(guest => guest.trip === tripId);
+    link.hidden = !guest && (!status.binding || status.mode === 'local' || Boolean(tripId && status.imports.includes(tripId)));
     const text = label(status, tripId);
     link.title = text;
     link.setAttribute('aria-label', text);
@@ -151,6 +161,12 @@ export function driveSettings(ctx) {
         { class: 'primary', disabled: disabled || !online, icon: 'cloud' }),
       remote && binding?.enabled && authorized && action('Sincronizza adesso', () => run(() => sync.sync()), { class: 'primary', disabled: disabled || !online }),
       binding && (personal || official && authorized) && folderLink(binding.root, 'Apri archivio su Google Drive')));
+    if (status.guests.length) controls.append(sectionTitle('Viaggi ricevuti tramite invito'),
+      ...status.guests.map(guest => {
+        const trip = status.trips.find(row => row.id === guest.trip);
+        return muted((trip?.name ? trip.name + ' · ' : '') + (status.guestErrors[guest.trip] || label(status, guest.trip)));
+      }), status.guests.some(guest => !guest.revoked) &&
+        toolbar(action('Sincronizza viaggi condivisi', () => run(() => sync.sync()), { disabled: disabled || !online })));
     const options = [
       remote && binding && check('Sincronizzazione automatica', 'sync-auto', binding.automatic, event => run(() => sync.settings({ automatic: event.target.checked }))),
       remote && binding && check('Download automatico dei documenti', 'sync-download', binding.downloads, event => run(() => sync.settings({ downloads: event.target.checked }))),

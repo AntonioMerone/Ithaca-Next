@@ -3,3 +3,9 @@ main = "index.js"
 compatibility_date = "2025-12-01"
 workers_dev = true
 preview_urls = false
+
+[[d1_databases]]
+binding = "INVITATIONS"
+database_name = "ithaca-next-invitations"
+database_id = "8e2c2670-7c3e-4c21-ad26-70fe95199e48"
+migrations_dir = "migrations"

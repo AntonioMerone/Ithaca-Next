@@ -68,9 +68,11 @@ export function simulatedDrive() {
     if (path.startsWith('/upload/') && method === 'POST') {
       if (quota) return error(403, 'storageQuotaExceeded');
       if (url.searchParams.get('uploadType') === 'multipart') {
-        const info = JSON.parse(/\r\n\r\n(\{.*\})\r\n--/.exec(request.postData())[1]);
+        const boundary = request.headers()['content-type'].split('boundary=')[1];
+        const [, metadata, media] = request.postData().split('--' + boundary);
+        const info = JSON.parse(metadata.slice(metadata.indexOf('\r\n\r\n') + 4, -2));
         if (files.has(info.id)) return error(409, 'alreadyExists');
-        return send(save(info, Buffer.alloc(0)));
+        return send(save(info, Buffer.from(media.slice(media.indexOf('\r\n\r\n') + 4, -2))));
       }
       const info = request.postDataJSON();
       if (files.has(info.id)) return error(409, 'alreadyExists');
@@ -116,6 +118,7 @@ export function simulatedDrive() {
     async fetch(input, init) {
       const request = new Request(input, init);
       if (new URL(request.url).hostname === 'oauth2.googleapis.com') {
+        assert.equal(request.redirect, 'manual');
         const form = await request.formData();
         assert.equal(form.get('grant_type'), 'refresh_token');
         assert.equal(form.get('refresh_token'), 'simulated-refresh');

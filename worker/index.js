@@ -1,5 +1,7 @@
 import { GatewayError, boundedBody, check, parseJson, resourceId, security, sha256 } from './security.js';
 import { fields, folderMime, googleClient, googleOrigin, uploadPath } from './google.js';
+import { invites } from './invites.js';
+import { validateOperation } from '../src/sync/operations.js';
 
 const marker = 'ithaca-next-1';
 const folders = ['trip', 'documents', 'operations', 'images'];
@@ -19,7 +21,7 @@ function properties(raw, root) {
   return raw.kind === 'asset' ? Object.keys(raw).length === 6 && sha256(raw.sha) : Object.keys(raw).length === 5;
 }
 
-function archiveQuery(q, root) {
+function archiveQuery(q, root, guest) {
   let rest = /^trashed=false and \(([^\r\n]{1,2048})\)$/.exec(q ?? '')?.[1];
   check(rest);
   const parsed = new Map();
@@ -36,6 +38,7 @@ function archiveQuery(q, root) {
     if (rest) { check(rest.startsWith(' and ') && rest.length > 5); rest = rest.slice(5); }
   }
   check(parsed.get('archive') === root && parsed.get('ithaca') === marker, 403, 'outsideArchive');
+  if (guest) check(parsed.get('trip') === guest.trip, 403, 'outsideArchive');
   const filters = [...parsed].map(([key, value]) => key === 'parent' ? "'" + value + "' in parents" :
     key === 'mime' ? "mimeType='" + folderMime + "'" : property(key, value));
   return { q: 'trashed=false and ' + filters.join(' and '), parent: parsed.get('parent') };
@@ -50,7 +53,7 @@ const pointer = (query, name, required = false) => {
 const isName = name => typeof name === 'string' && name.trim() && name.length <= 32_000 && !name.includes('\0');
 const jsonify = (body, status = 200, headers = {}) => Response.json(body, { status, headers });
 
-function validatedArchive(google, root) {
+function validatedArchive(google, root, guest) {
   const known = new Map();
   function get(id) {
     if (!known.has(id)) known.set(id, google.read(filePath(id), { fields }));
@@ -59,10 +62,11 @@ function validatedArchive(google, root) {
   async function allowed(file) {
     if (!resourceId(file?.id) || file.trashed) return false;
     const tags = file.appProperties;
-    if (file.id === root) return file.mimeType === folderMime && tags?.ithaca === marker && tags?.kind === 'archive';
+    if (file.id === root) return !guest && file.mimeType === folderMime && tags?.ithaca === marker && tags?.kind === 'archive';
     if (!properties(tags, root) || file.parents?.length !== 1) return false;
+    if (guest && tags.trip !== guest.trip) return false;
     const [parent] = file.parents;
-    if (tags.kind === 'trip') return parent === root && file.mimeType === folderMime;
+    if (tags.kind === 'trip') return parent === root && (!guest || file.id === guest.folder) && file.mimeType === folderMime;
     if (!resourceId(parent) || parent === file.id || parent === root) return false;
     const expected = folders.includes(tags.kind) ? ['trip'] : tags.kind === 'operation' ? ['operations'] : ['documents', 'images'];
     let container;
@@ -80,6 +84,7 @@ function validatedArchive(google, root) {
     check(value && Object.keys(value).length === 5 && resourceId(value.id) && value.id !== root && isName(value.name) &&
       properties(value.appProperties, root) && Array.isArray(value.parents) && value.parents.length === 1 && resourceId(value.parents[0]));
     const tags = value.appProperties;
+    if (guest) check(tags.trip === guest.trip && tags.kind !== 'trip', 403, 'outsideArchive');
     const parent = await file(value.parents[0]);
     if (isFolder) {
       check(value.mimeType === folderMime && (tags.kind === 'trip' ? parent.id === root :
@@ -101,24 +106,27 @@ function respond(answer, origin) {
   headers.set('Vary', 'Origin');
   if (origin) {
     headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Content-Range, X-Upload-Content-Type, X-Upload-Content-Length');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Content-Range, X-Upload-Content-Type, X-Upload-Content-Length, X-Ithaca-Upload-Status');
     headers.set('Access-Control-Expose-Headers', 'Location, Range, Content-Length');
   }
   return new Response(answer.body, { status: answer.status, headers });
 }
 
-export function createGateway(env, fetcher = fetch) {
+export function createGateway(env, fetcher = (input, init) => globalThis.fetch(input, init)) {
   const root = env.GOOGLE_ARCHIVE_ID;
   const origin = env.APP_ORIGIN;
-  check(resourceId(root) && resourceId(env.GOOGLE_ACCOUNT_ID) && origin && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET &&
-    env.GOOGLE_REFRESH_TOKEN, 503, 'gatewayNotConfigured');
+  check(resourceId(root) && resourceId(env.GOOGLE_ACCOUNT_ID), 503, 'gatewayArchiveConfigurationInvalid');
+  check(origin && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REFRESH_TOKEN, 503, 'gatewayGoogleConfigurationMissing');
+  check(sha256(env.ITHACA_PAIRING_HASH) && sha256(env.ITHACA_DEVICE_KEY), 503, 'gatewayDeviceConfigurationInvalid');
   const auth = security(env);
   const google = googleClient(env, fetcher);
+  const links = invites(env.INVITATIONS);
 
-  async function upload(request, url, archive, device) {
+  async function upload(request, url, archive, device, guest) {
     if (request.method === 'POST' && url.searchParams.get('uploadType') === 'resumable') {
       const meta = await archive.metadata(parseJson(await boundedBody(request, metadataSize)), false);
+      if (guest) check(meta.appProperties.kind === 'asset', 403, 'operationRequiresValidation');
       const length = request.headers.get('X-Upload-Content-Length');
       const size = Number(length);
       check(/^\d+$/.test(length ?? '') && Number.isSafeInteger(size) && size > 0 &&
@@ -161,31 +169,86 @@ export function createGateway(env, fetcher = fetch) {
     const response = await google.send(ticket.location, { method: 'PUT', body: bytes, headers, allowed: [308] });
     if (response.status === 308) {
       const acknowledged = response.headers.get('Range');
-      return new Response(null, { status: 308, headers: acknowledged ? { Range: acknowledged } : {} });
+      const status = request.headers.get('X-Ithaca-Upload-Status') === '202' ? 202 : 308;
+      return new Response(null, { status, headers: acknowledged ? { Range: acknowledged } : {} });
     }
     const result = await response.json();
     check(result.id === ticket.id, 502, 'googleUploadInvalid');
     return jsonify(result);
   }
 
+  async function saveGuestOperation(request, archive, guest) {
+    const body = parseJson(await boundedBody(request, operationSize + metadataSize));
+    const meta = await archive.metadata(body?.metadata, false);
+    let op;
+    try { op = validateOperation(body?.operation, { remote: true }); }
+    catch { throw new GatewayError(400, 'invalidOperation'); }
+    check(meta.appProperties.kind === 'operation' && meta.appProperties.logical === op.id && op.tripId === guest.trip &&
+      !op.events.some(event => event.store === 'trips' && (!event.before || !event.after)), 403, 'guestOperationForbidden');
+    const boundary = 'ithaca-' + crypto.randomUUID();
+    const data = JSON.stringify(op);
+    check(new TextEncoder().encode(data).length <= operationSize, 413, 'requestTooLarge');
+    try {
+      const answer = await google.send(uploadPath, { query: { uploadType: 'multipart', fields }, method: 'POST',
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+        body: '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(meta) +
+          '\r\n--' + boundary + '\r\nContent-Type: application/json\r\n\r\n' + data + '\r\n--' + boundary + '--\r\n' });
+      return jsonify(await answer.json());
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      const existing = await archive.file(meta.id);
+      check(existing.appProperties.kind === 'operation' && existing.appProperties.logical === op.id &&
+        (await (await google.send(filePath(meta.id), { query: { alt: 'media' } })).text()) === data, 409, 'operationConflict');
+      return jsonify(existing);
+    }
+  }
+
   async function route(request, url) {
     const method = request.method;
     const path = url.pathname.substring(3);
-    const archive = validatedArchive(google, root);
     if (method === 'POST' && path === '/pair') {
       const input = parseJson(await boundedBody(request, 1024));
       const token = await auth.pair(input?.code);
       const { user, storageQuota } = await google.identity();
-      await archive.file(root);
+      await validatedArchive(google, root).file(root);
       return jsonify({ token, root, account: { id: user.permissionId, email: user.emailAddress ?? '' }, storageQuota });
     }
-    const device = await auth.authenticate(request.headers.get('Authorization'));
-    if (path === uploadPath) return upload(request, url, archive, device);
+    const authorization = request.headers.get('Authorization');
+    const invitation = /^Bearer IthacaInvite\.([A-Za-z0-9_-]{43})$/.exec(authorization ?? '')?.[1];
+    const guest = invitation ? await links.lookup(invitation) : null;
+    const device = guest ? 'guest/' + invitation : await auth.authenticate(authorization);
+    const archive = validatedArchive(google, root, guest);
+    if (guest && method === 'POST' && path === '/invite/accept') {
+      await archive.file(guest.folder);
+      return jsonify({ trip: guest.trip, root });
+    }
+    if (path === '/invites' && method === 'GET') {
+      check(!guest, 403, 'guestOperationForbidden');
+      return jsonify(await links.list());
+    }
+    const managedTrip = /^\/invite\/([A-Za-z0-9_-]{1,120})$/.exec(path)?.[1];
+    if (managedTrip) {
+      check(!guest, 403, 'guestOperationForbidden');
+      if (method === 'GET') return jsonify(await links.active(managedTrip));
+      if (method === 'DELETE') { await links.revoke(managedTrip); return jsonify({ active: false }); }
+      check(method === 'POST');
+      const { folder } = parseJson(await boundedBody(request, 1024)) ?? {};
+      check(resourceId(folder));
+      const file = await archive.file(folder);
+      check(file.appProperties.kind === 'trip' && file.appProperties.trip === managedTrip, 403, 'outsideArchive');
+      return jsonify(await links.create(managedTrip, folder));
+    }
+    if (guest && method === 'POST' && path === '/guest-operation') return saveGuestOperation(request, archive, guest);
+    if (path === uploadPath) return upload(request, url, archive, device, guest);
     if (path === '/drive/v3/files/generateIds' && method === 'GET') {
       return jsonify(await google.read(path, { count: 1, space: 'drive' }));
     }
-    if (path === '/drive/v3/changes/startPageToken' && method === 'GET') return jsonify(await google.read(path));
+    if (path === '/drive/v3/changes/startPageToken' && method === 'GET') {
+      check(!guest, 403, 'outsideArchive');
+      return jsonify(await google.read(path));
+    }
     if (path === '/drive/v3/changes' && method === 'GET') {
+      check(!guest, 403, 'outsideArchive');
       const data = await google.read(path, { pageToken: pointer(url.searchParams, 'pageToken', true), pageSize, spaces: 'drive',
         includeRemoved: false, fields: 'nextPageToken,newStartPageToken,changes(removed,fileId,file(' + fields + '))' });
       const changes = [];
@@ -193,8 +256,8 @@ export function createGateway(env, fetcher = fetch) {
       return jsonify({ ...data, changes });
     }
     if (path === '/drive/v3/files' && method === 'GET') {
-      const { q, parent } = archiveQuery(url.searchParams.get('q'), root);
-      if (parent) await archive.file(parent);
+      const { q, parent } = archiveQuery(url.searchParams.get('q'), root, guest);
+      if (parent && !(guest && parent === root)) await archive.file(parent);
       const data = await google.read(path, { q, pageSize, spaces: 'drive', pageToken: pointer(url.searchParams, 'pageToken'),
         fields: 'nextPageToken,files(' + fields + ')' });
       const files = [];
@@ -250,9 +313,11 @@ let gateway;
 export default {
   fetch(request, env) {
     try { gateway ??= createGateway(env); return gateway(request); }
-    catch {
+    catch (error) {
       const origin = request.headers.get('Origin') === env.APP_ORIGIN ? env.APP_ORIGIN : null;
-      return respond(jsonify({ error: { errors: [{ reason: 'gatewayNotConfigured' }] } }, 503), origin);
+      const reason = error instanceof GatewayError ? error.reason : 'gatewayNotConfigured';
+      console.warn('[Ithaca gateway] Configurazione non disponibile', reason, error?.name);
+      return respond(jsonify({ error: { errors: [{ reason }] } }, 503), origin);
     }
   }
 };
