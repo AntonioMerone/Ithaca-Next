@@ -52,13 +52,17 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     for (const match of (query?.q ?? '').matchAll(/'([A-Za-z0-9_-]+)' in parents/g)) referenced.add(match[1]);
     const resourceKeys = [...referenced].filter(id => keys.has(id)).map(id => id + '/' + keys.get(id)).join(',');
     signal?.throwIfAborted();
-    const uploadController = resume || query?.uploadType === 'resumable' ? new AbortController() : null;
-    const cancelUpload = () => uploadController.abort(signal.reason);
-    const deadline = uploadController && setTimeout(() => uploadController.abort(), 60_000);
-    if (uploadController) signal?.addEventListener('abort', cancelUpload, { once: true });
+    const timeout = resume || target.pathname === new URL(uploads).pathname ? 60_000 : 25_000;
+    const canCombine = typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function';
+    const fallback = canCombine && query?.alt !== 'media' ? null : new AbortController();
+    const deadline = fallback ? setTimeout(() => fallback.abort(), timeout) : null;
+    const cancel = () => fallback.abort(signal.reason);
+    if (fallback) signal?.addEventListener('abort', cancel, { once: true });
+    const timed = fallback?.signal ?? AbortSignal.timeout(timeout);
+    const requestSignal = signal && !fallback ? AbortSignal.any([signal, timed]) : timed;
     let response;
     try {
-      response = await transport(target, { method, signal: uploadController?.signal ?? signal, cache: 'no-store', credentials: 'omit',
+      response = await transport(target, { method, signal: requestSignal, cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', redirect: 'error',
         headers: { Authorization: 'Bearer ' + token, ...(json === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(resourceKeys ? { 'X-Goog-Drive-Resource-Keys': resourceKeys } : {}),
@@ -69,9 +73,9 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
       if (signal?.aborted) throw signal.reason;
       throw new DriveError(0, '', 0, request);
     } finally {
-      if (uploadController) {
+      if (fallback) {
         clearTimeout(deadline);
-        signal?.removeEventListener('abort', cancelUpload);
+        signal?.removeEventListener('abort', cancel);
       }
     }
     if (resume && response.ok && response.headers.get('X-HTTP-Status-Code-Override') === '308') {
@@ -131,7 +135,7 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
     const range = response.headers.get('Range');
     const end = range && /^bytes=0-(\d+)$/.exec(range);
     const byte = end ? Number(end[1]) + 1 : 0;
-    if (!Number.isSafeInteger(byte) || byte < 0 || byte > length) throw new Error('Intervallo di upload Drive non valido.');
+    if (range && !end || !Number.isSafeInteger(byte) || byte < 0 || byte > length) throw new Error('Intervallo di upload Drive non valido.');
     return byte;
   }
   async function upload(metadata, blob, progress = () => {}, checkpoint) {
@@ -148,19 +152,20 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
       return verified;
     }
     if (old) return finish(old);
-    if (!blob.size) {
-      const boundary = 'ithaca-' + metadata.id;
+    const saved = await checkpoint?.load();
+    if ((!saved && blob.size <= 256 * 1024) || !blob.size) {
+      const boundary = 'ithaca-' + crypto.randomUUID();
       const body = new Blob(['--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
         JSON.stringify(metadata), '\r\n--' + boundary + '\r\nContent-Type: ' + metadata.mimeType + '\r\n\r\n',
         blob, '\r\n--' + boundary + '--\r\n']);
       return retry(async () => {
         try {
-          return check(await (await send(uploads, { query: { uploadType: 'multipart', fields: fileFields }, method: 'POST', body,
+          return await finish(await (await send(uploads, { query: { uploadType: 'multipart', fields: fileFields }, method: 'POST', body,
             headers: { 'Content-Type': 'multipart/related; boundary=' + boundary } })).json());
         } catch (error) {
           if (error.status !== 409 && !isRetryableDriveError(error)) throw error;
           const existing = await confirmed(metadata.id);
-          if (existing) return check(existing);
+          if (existing) return finish(existing);
           throw error;
         }
       });
@@ -172,13 +177,13 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
           !target.username && !target.password && !target.hash && target.searchParams.has('upload_id');
       } catch { return false; }
     }
-    const saved = await checkpoint?.load();
     let session = saved?.size === blob.size && saved.mime === metadata.mimeType && validSession(saved.uri) ? saved.uri : null;
     if (saved && !session) await checkpoint.save(null);
     const probe = () => retry(() => send(session, { method: 'PUT', headers: { 'Content-Range': 'bytes */' + blob.size }, allow: [308], resume: true }));
     for (let sessionAttempt = 0; sessionAttempt < options.attempts; sessionAttempt++) {
       let offset = 0;
       let stalled = 0;
+      let stalledSession = false;
       try {
         if (session) {
           const current = await probe();
@@ -209,7 +214,10 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
           }
           if (response.status !== 308) return await finish(await response.json());
           const next = nextByte(response, blob.size);
-          if (next <= offset && ++stalled >= options.attempts) throw new DriveError(0);
+          if (next <= offset && ++stalled >= options.attempts) {
+            stalledSession = true;
+            throw new DriveError(0, '', 0, 'PUT /upload/drive/v3/files');
+          }
           if (next > offset) stalled = 0;
           offset = next;
           progress(offset, blob.size);
@@ -220,14 +228,14 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
       } catch (error) {
         const expired = error.status === 404 || error.status === 410;
         if (error.status !== 409 && !expired && !isRetryableDriveError(error)) throw error;
-        if (expired) {
+        if (expired || stalledSession) {
           session = null;
           if (checkpoint) await checkpoint.save(null);
         }
         const complete = await confirmed(metadata.id);
         if (complete) return await finish(complete);
         if (sessionAttempt + 1 === options.attempts) throw error;
-        await sleep(options.retryBase * 2 ** sessionAttempt, signal);
+        await sleep(Math.min(60_000, Math.max(error.retryAfter || 0, options.retryBase * 2 ** sessionAttempt)), signal);
       }
     }
   }
@@ -293,14 +301,26 @@ export function createDriveClient(token, { signal, transport = fetch, sleep = wa
         if (blob.size > maxBytes) throw new Error('Dimensione remota non valida.');
         return blob;
       }
-      // The Response retains a binary body without exposing a full ArrayBuffer.
-      const bounded = new Response(response.body.pipeThrough(new TransformStream({
-        transform(chunk, controller) {
-          maxBytes -= chunk.byteLength;
-          if (maxBytes < 0) throw new Error('Dimensione remota non valida.');
-          controller.enqueue(chunk);
-        }
-      })));
+      const reader = response.body.getReader();
+      const bounded = new Response(new ReadableStream({
+        async pull(controller) {
+          const idle = setTimeout(() => {
+            controller.error(new DriveError(0, '', 0, 'GET /drive/v3/files/:id'));
+            reader.cancel().catch(() => {});
+          }, 60_000);
+          try {
+            const { done, value } = await reader.read();
+            if (done) { if (controller.desiredSize !== null) controller.close(); return; }
+            maxBytes -= value.byteLength;
+            if (maxBytes < 0) {
+              await reader.cancel();
+              throw new Error('Dimensione remota non valida.');
+            }
+            controller.enqueue(value);
+          } finally { clearTimeout(idle); }
+        },
+        cancel(reason) { return reader.cancel(reason); }
+      }));
       return bounded.blob().catch(error => {
         if (signal?.aborted || maxBytes < 0) throw error;
         throw new DriveError(0);

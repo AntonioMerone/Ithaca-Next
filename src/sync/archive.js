@@ -2,7 +2,7 @@ import { baseMime, binaryMime, requireValue } from '../model.js';
 import { digestBlob } from '../files.js';
 import { config } from './config.js';
 import { folderMime, property, quote, validDriveId } from './drive-client.js';
-import { validateOperation } from './operations.js';
+import { assetStores, validateOperation } from './operations.js';
 
 const marker = 'ithaca-next-' + config.protocol;
 export const tags = (kind, extra = {}) => ({ ithaca: marker, kind, ...extra });
@@ -10,7 +10,10 @@ const query = values => Object.entries(values).map(([key, value]) => property(ke
 const inFolder = id => quote(id) + ' in parents';
 const marked = (file, values) => !file.trashed && Object.entries(values).every(([key, value]) => file.appProperties?.[key] === value);
 const json = value => new Blob([JSON.stringify(value)], { type: 'application/json' });
-const driveMime = value => baseMime(value).startsWith('application/vnd.google-apps.') ? binaryMime : baseMime(value);
+const driveMime = value => {
+  const mime = baseMime(value).toLowerCase();
+  return mime.startsWith('application/vnd.google-apps.') ? binaryMime : mime;
+};
 
 export async function discover(drive) {
   const folders = ' and mimeType=' + quote(folderMime);
@@ -50,9 +53,7 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
   async function plannedId(key) {
     const saved = await storage.link(cacheKey(key));
     if (saved) return saved.remoteId;
-    const id = await drive.generateId();
-    await storage.saveLink(cacheKey(key), id);
-    return id;
+    return storage.reserveLink(cacheKey(key), await drive.generateId());
   }
   function upload(metadata, blob, progress) {
     const key = cacheKey('upload/' + metadata.id);
@@ -121,6 +122,55 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
     requireValue(checked === sha, 'L’impronta dell’allegato Drive non corrisponde.');
   }
 
+  async function sendAsset(op, event, parent, progress) {
+    if (event.before && event.asset && !event.resolve?.includes('$asset')) return event;
+    const row = event.after;
+    let saved = event.asset;
+    if (!saved && event.before) {
+      const candidates = new Map();
+      for (const id of event.parents) {
+        const prior = (await storage.operation(id))?.events.find(entry => entry.store === event.store && entry.id === event.id)?.asset;
+        if (prior?.size === row.size && prior.mime === row.mime && (!row.sha256 || prior.sha === row.sha256)) {
+          candidates.set(prior.sha, prior);
+        }
+      }
+      if (candidates.size === 1) saved = candidates.values().next().value;
+    }
+    saved ??= await storage.asset(event.id);
+    const media = event.asset ? null : await storage.media(op.id, event.id);
+    const blob = media?.blob;
+    if (blob) requireValue(blob.size === row.size, 'La dimensione dell’originale locale non corrisponde.');
+    const sha = blob ? media.sha256 ?? await digestBlob(blob, signal) : saved?.sha;
+    requireValue(sha && (!row.sha256 || row.sha256 === sha), 'Originale locale mancante o impronta del documento non corrispondente.');
+    if (blob && !media.sha256) await storage.saveMediaDigest(op.id, row.id, sha);
+    const appProperties = fileTag('asset', op.tripId, { logical: row.id, sha });
+    const name = row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1];
+    let file;
+    if (saved?.sha === sha && !sharedFolder) {
+      try { file = await drive.get(saved.remoteId); }
+      catch (error) { if (error.status !== 404 || !blob) throw error; }
+    } else {
+      const candidates = await drive.list(query(appProperties) + (sharedFolder ? ' and ' + inFolder(parent) : ''));
+      requireValue(candidates.length <= 1, 'Sono presenti più copie Drive dello stesso allegato.');
+      file = candidates[0];
+    }
+    if (event.asset) requireValue(file?.id === event.asset.remoteId, 'Il riferimento al documento su Drive non è più accessibile.');
+    if (file) {
+      requireValue(marked(file, appProperties) && file.mimeType === driveMime(row.mime), 'I metadati dell’allegato su Drive non corrispondono.');
+      await verifyBytes(file, row.size, sha);
+      file = await moveAsset(file, cachedFolders.get(op.tripId), parent);
+    } else {
+      requireValue(blob, 'Il contenuto originale di un allegato in attesa non è disponibile.');
+      progress(row, 0, row.size);
+      file = await upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
+        parents: [parent], appProperties }, blob, (sent, total) => progress(row, sent, total));
+      await verifyBytes(file, row.size, sha);
+    }
+    if (event.asset) return event;
+    return { ...event, after: event.store === 'files' && !row.sha256 ? { ...row, sha256: sha } : row,
+      asset: { remoteId: file.id, sha, size: row.size, mime: row.mime } };
+  }
+
   return {
     createRoot: () => folder(config.rootName, tags('archive'), 'archive'),
     async sharedFolders() {
@@ -181,44 +231,26 @@ export function createArchive(drive, storage, root, account, sharedFolder, signa
     async push(op, progress = () => {}) {
       const folders = await structures(op);
       const events = [];
+      const failures = [];
       for (const event of op.events) {
-        let next = event;
-        if (event.after && ['files', 'covers'].includes(event.store) && !event.asset) {
-          const row = event.after;
-          let descriptor = await storage.asset(event.id);
-          const media = await storage.media(op.id, event.id);
-          const blob = media?.blob;
-          if (blob || !descriptor) {
-            requireValue(blob && blob.size === row.size, 'Il contenuto originale di un allegato in attesa non è disponibile.');
-            const sha = media.sha256 ?? row.sha256 ?? await digestBlob(blob, signal);
-            requireValue(!row.sha256 || row.sha256 === sha, 'Impronta del documento locale non corrispondente.');
-            if (!media.sha256 && !row.sha256) await storage.saveMediaDigest(op.id, event.id, sha);
-            if (descriptor?.sha !== sha) {
-              const parent = folders.documents;
-              const appProperties = fileTag('asset', op.tripId, { logical: row.id, sha });
-              const existing = await drive.list(query(appProperties) + (sharedFolder ? ' and ' + inFolder(parent) : ''));
-              requireValue(existing.length <= 1, 'Sono presenti più copie Drive dello stesso allegato.');
-              const name = row.originalName || row.name || 'Copertina.' + row.mime.split('/')[1];
-              progress(row, 0, row.size);
-              const file = existing.length ? await moveAsset(existing[0], cachedFolders.get(op.tripId), parent) :
-                await upload({ id: await plannedId('asset/' + row.id + '/' + sha), name, mimeType: driveMime(row.mime),
-                  parents: [parent], appProperties }, blob, (sent, total) => progress(row, sent, total));
-              requireValue(file.mimeType === driveMime(row.mime), 'Il tipo dell’allegato su Drive non corrisponde.');
-              await verifyBytes(file, row.size, sha);
-              descriptor = { remoteId: file.id, sha, size: row.size, mime: row.mime };
-            }
-          }
-          const { remoteId, sha, size, mime } = descriptor;
-          next = { ...event, after: event.store === 'files' && !row.sha256 ? { ...row, sha256: sha } : row,
-            asset: { remoteId, sha, size, mime } };
+        if (!event.after || !assetStores.includes(event.store)) {
+          events.push(event);
+          continue;
         }
-        events.push(next);
+        try { events.push(await sendAsset(op, event, folders.documents, progress)); }
+        catch (error) {
+          if (signal?.aborted || error.name === 'AbortError' || error.status === 401) throw error;
+          failures.push({ id: event.id, name: event.after.name ?? 'Copertina', error });
+          progress(event.after, null);
+        }
       }
+      if (failures.length) throw Object.assign(new Error(failures[0].error.message), { failures });
       const uploaded = validateOperation({ ...op, events }, { remote: true });
       const blob = json(uploaded);
       requireValue(blob.size <= config.maxOperationBytes, 'L’operazione contiene troppi dati testuali per il protocollo Drive. I dati locali restano disponibili.');
-      await upload({ id: await plannedId('op/' + op.id), name: op.id + '.json', mimeType: 'application/json',
+      const file = await upload({ id: await plannedId('op/' + op.id), name: op.id + '.json', mimeType: 'application/json',
         parents: [folders.operations], appProperties: fileTag('operation', op.tripId, { logical: op.id }) }, blob);
+      await verifyBytes(file, blob.size, await digestBlob(blob, signal));
       return uploaded;
     },
     async fetchAsset(asset) {

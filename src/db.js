@@ -97,7 +97,7 @@ export function createRepository(db) {
     }
   }
 
-  const notify = () => channel?.postMessage('changed');
+  const notify = (local = false) => channel?.postMessage({ local });
   const localChanges = new Set();
   const sync = createSyncStorage(transact, stores, () => { notify(); subscribers.forEach(fn => fn()); });
   const write = async (action, { importing = false } = {}) => {
@@ -109,7 +109,7 @@ export function createRepository(db) {
       await journal.commit(importing);
       return result;
     });
-    notify();
+    notify(true);
     localChanges.forEach(fn => fn());
     return result;
   };
@@ -154,7 +154,12 @@ export function createRepository(db) {
 
   return {
     sync,
-    onLocalChange(fn) { localChanges.add(fn); return () => localChanges.delete(fn); },
+    onLocalChange(fn) {
+      const remoteChange = event => { if (event.data?.local) fn(); };
+      localChanges.add(fn);
+      channel?.addEventListener('message', remoteChange);
+      return () => { localChanges.delete(fn); channel?.removeEventListener('message', remoteChange); };
+    },
     async snapshot(includeBlobs = false) {
       const names = includeBlobs ? [...recordStores, 'blobs'] : recordStores;
       return transact(names, 'readonly', async t => Object.fromEntries(await Promise.all(names.map(async name => [name, await t.all(name)]))));

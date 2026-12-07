@@ -179,7 +179,7 @@ export function driveSettings(ctx) {
       binding && muted(countLabel(pendingHere, 'modifica in attesa', 'modifiche in attesa') + ' · ' + countLabel(missingHere, 'allegato da scaricare', 'allegati da scaricare')),
       status.uploading ? muted('Upload in corso · ' + status.uploading.name + ' · ' + status.uploading.percent + ' %') : status.step && muted(status.step),
       storageQuota?.limit && muted('Spazio Drive disponibile · ' + humanSize(Math.max(0, Number(storageQuota.limit) - Number(storageQuota.usage || 0)))),
-      status.diagnostic && muted(status.diagnostic)
+      (status.diagnostic || status.lastUploadFailure) && muted(status.diagnostic || status.lastUploadFailure)
     ].filter(Boolean));
     personalControls.replaceChildren(...options);
     if (tripFolders.parentNode !== personalTrips) personalTrips.append(tripFolders);

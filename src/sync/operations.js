@@ -138,7 +138,7 @@ function projectRecord(events) {
   const versions = [...new Map(latestAssets.map(event => [event.asset.sha, { op: event.op, value: event.asset }])).values()];
   if (versions.length > 1) conflict.push({ field: '$asset', variants: versions });
   const asset = latestAssets.at(-1)?.asset;
-  if (asset && newest.store === 'files' && valid.sha256) valid = { ...valid, sha256: asset.sha };
+  if (asset && newest.store === 'files') valid = { ...valid, sha256: asset.sha };
   return { row: valid, original, heads: heads.map(event => event.op), conflict, asset };
 }
 

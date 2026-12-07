@@ -83,28 +83,51 @@ export function uploadDialog(ctx, itemId = '') {
   field('Informazione collegata', target), label, submit('Salva file')));
 }
 
-function fileSyncLabel(file, status) {
-  if (!file) return '';
-  if (file.confirmed) return file.local ? 'Sincronizzato · disponibile offline' : 'Sincronizzato · da scaricare';
-  if (!status.online) return 'Offline · salvato sul dispositivo';
-  if (!status.authorized) return 'Ricollega Google Drive';
-  return status.error ? 'Errore di sincronizzazione' : 'Salvataggio in corso';
+function documentStatus(id, status) {
+  const file = status.fileStates[id];
+  if (!file) return {};
+  if (status.uploading?.id === id) return { text: 'Caricamento in corso' };
+  if (!file.pending && file.confirmed) return { text: file.local ? 'Sincronizzato · disponibile offline' : 'Sincronizzato · da scaricare' };
+  if (!file.pending || status.mode === 'local') return { text: file.local ? 'Salvato sul dispositivo' : '' };
+  if (!status.online) return { text: 'Salvato sul dispositivo · in attesa di sincronizzazione' };
+  if (!status.authorized || status.selectedAccount?.id !== file.account || (!file.guest && !status.binding?.enabled)) {
+    return { text: 'In attesa di sincronizzazione · Ricollega Google Drive' };
+  }
+  return file.failed ? { text: 'Trasferimento non riuscito — Riprova', retry: true } : { text: 'In attesa di sincronizzazione' };
+}
+
+export function watchFileRows(ctx, rows) {
+  let state;
+  let connection;
+  ctx.cleanup(ctx.sync.subscribe(status => {
+    const next = [status.online, status.authorized, status.mode, status.selectedAccount?.id, status.binding?.enabled, status.uploading?.id].join('/');
+    if (state === status.fileStates && connection === next) return;
+    state = status.fileStates;
+    connection = next;
+    for (const element of rows.querySelectorAll('[data-file-status]')) {
+      const { text, retry } = documentStatus(element.dataset.fileStatus, status);
+      if (element.textContent !== (text ?? '')) element.textContent = text ?? '';
+      const button = element.closest('.row')?.querySelector('[data-file-retry]');
+      if (button) button.hidden = !retry;
+    }
+  }));
+  return rows;
 }
 
 export function fileRow(ctx, file, { controls = false } = {}) {
   const item = ctx.data.item(file.itemId);
+  const state = documentStatus(file.id, ctx.sync.current);
+  const retry = controls && menuButton('Riprova il trasferimento', () => ctx.run(() => ctx.sync.retry()));
+  if (retry) { retry.dataset.fileRetry = ''; retry.hidden = !state.retry; }
   const row = line(file.name, join(item?.title, fileInfo(file)), fileUrl(file), {
     icon: image(file) ? 'image' : 'file', color: pdf(file) ? 'terra' : 'lavanda',
     after: controls ? menu('Menu documento ' + file.name, [
-      menuButton('Rinomina o collega', () => editFile(ctx, file)),
+      retry, menuButton('Rinomina o collega', () => editFile(ctx, file)),
       menuButton('Esporta', () => exportFile(ctx, file)),
       menuButton('Elimina', () => removeFile(ctx, file), true)
     ]) : null
   });
-  if (ctx.sync.shared(file.tripId)) {
-    const status = el('small', { class: 'muted', 'data-file-status': file.id }, fileSyncLabel(ctx.sync.current.fileStates[file.id], ctx.sync.current));
-    row.querySelector('.row-copy')?.append(status);
-  }
+  row.querySelector('.row-copy')?.append(el('small', { class: 'muted', 'data-file-status': file.id }, state.text));
   return row;
 }
 
@@ -131,18 +154,7 @@ export function documents(ctx, item = null) {
   }
   search.addEventListener('input', () => { ctx.query({ q: search.value }); populate(); });
   populate();
-  let lastStates;
-  let lastConnection;
-  ctx.cleanup(ctx.sync.subscribe(status => {
-    const connection = [status.online, status.authorized, status.error].join('/');
-    if (lastStates === status.fileStates && connection === lastConnection) return;
-    lastStates = status.fileStates;
-    lastConnection = connection;
-    for (const element of rows.querySelectorAll('[data-file-status]')) {
-      const label = fileSyncLabel(status.fileStates[element.dataset.fileStatus], status);
-      if (element.textContent !== label) element.textContent = label;
-    }
-  }));
+  watchFileRows(ctx, rows);
   return [heading, el('div', { class: 'stack' }, title(heading, join(item?.title ?? ctx.trip.name, countLabel(docs.length, 'documento', 'documenti'))),
     search, chips('Tipo di documento', [['all', 'Tutti'], ['pdf', 'PDF'], ['images', 'Immagini']], filter, value => { ctx.query({ filter: value }); ctx.redraw(); }),
     rows, toolbar(action(item ? 'Aggiungi allegati' : 'Aggiungi documenti', () => uploadDialog(ctx, item?.id), { class: 'primary', icon: 'plus' })))];
@@ -234,12 +246,20 @@ export function viewer(ctx, file) {
   const preview = el('div', { class: 'panel preview', 'aria-label': 'Anteprima documento' }, muted('Apertura del file…'));
   const buttons = toolbar();
   const availability = el('p', { class: 'muted', role: 'status' }, 'Verifica della disponibilità…');
+  const retry = action('Riprova', () => ctx.run(() => ctx.sync.retry()));
+  retry.hidden = true;
+  ctx.cleanup(ctx.sync.subscribe(status => {
+    const state = documentStatus(file.id, status);
+    const text = ctx.sync.guest(file.tripId)?.legacy ? 'Serve un nuovo invito Drive' : state.text;
+    if (text && availability.textContent !== text) availability.textContent = text;
+    retry.hidden = !state.retry;
+  }));
   const item = ctx.data.item(file.itemId);
   const removeLocal = menuButton('Rimuovi solo la copia locale', () => ctx.run(async () => {
     if (await confirmAction('Rimuovere la copia locale?', 'Potrai scaricare nuovamente il documento da Drive.', 'Rimuovi copia locale')) await ctx.sync.evict(file.id);
   }));
   removeLocal.hidden = true;
-  const box = dialog(file.name, el('div', { class: 'stack' }, muted(join(ctx.trip.name, fileInfo(file))), availability,
+  const box = dialog(file.name, el('div', { class: 'stack' }, muted(join(ctx.trip.name, fileInfo(file))), availability, retry,
     toolbar(menu('Menu documento', [menuButton('Rinomina o collega', () => editFile(ctx, file)), removeLocal,
       menuButton('Elimina documento', () => removeFile(ctx, file, () => box.close()), true)]),
       item && nav('Apri informazione: ' + item.title, infoUrl(item.tripId, item.id), { class: 'text-link' })), buttons, preview));
@@ -251,8 +271,8 @@ export function viewer(ctx, file) {
     if (!ctx.active()) return;
     const shared = ctx.sync.shared(file.tripId);
     const needsInvitation = ctx.sync.guest(file.tripId)?.legacy;
-    availability.textContent = join(blob ? 'Disponibile offline' : 'Copia locale assente', needsInvitation ? 'Serve un nuovo invito Drive' :
-      asset ? 'Confermato su Drive' : shared ? 'In attesa di sincronizzazione' : 'Archivio locale');
+    availability.textContent = needsInvitation ? 'Serve un nuovo invito Drive' : documentStatus(file.id, ctx.sync.current).text ||
+      (blob ? 'Salvato sul dispositivo' : 'Copia locale assente');
     if (!blob) {
       preview.replaceChildren(...[muted(shared ? navigator.onLine ? 'Il documento deve essere scaricato da Google Drive.' : 'Il documento deve essere scaricato. Torna online per aprirlo.' : 'Il file originale non è disponibile.'),
         shared && navigator.onLine && !needsInvitation && action('Scarica documento', () => ctx.run(async () => {

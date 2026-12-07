@@ -24,6 +24,7 @@ export function createSyncStorage(transact, stores, changed) {
   const saveAccount = (t, binding) => t.put('syncState', { id: accountKey(binding.account.id), value: binding });
   const history = (t, tripId) => t.by('syncLog', 'tripId', tripId);
   const uploadMark = (id, assetId) => id + '/' + assetId;
+  const fileIds = op => op?.events.filter(event => event.store === 'files' && event.after).map(event => event.id) ?? [];
 
   async function migrate(t) {
     if (await t.get('syncState', 'direct-drive-v3')) return;
@@ -108,25 +109,33 @@ export function createSyncStorage(transact, stores, changed) {
     if (!events.length) return;
     const operations = await history(t, tripId);
     const heads = projectTrip(operations).states;
-    const op = validateOperation(makeOperation(binding.device, tripId, events.map(event => ({
-      ...event, parents: event.parents ?? heads.get(rowKey(event.store, event.id))?.heads ?? []
-    }))));
-    const sequence = ((await t.get('syncState', 'sequence'))?.value ?? 0) + 1;
+    const newFile = event => event.store === 'files' && !event.before && event.after;
+    const groups = [events.filter(event => !newFile(event)), ...events.filter(newFile).map(event => [event])];
+    const saved = new Map(savedRows.map(row => [row.id, row]));
+    let sequence = (await t.get('syncState', 'sequence'))?.value ?? 0;
+    for (const group of groups) {
+      if (!group.length) continue;
+      const op = makeOperation(binding.device, tripId, group.map(event => ({
+        ...event, parents: event.parents ?? heads.get(rowKey(event.store, event.id))?.heads ?? []
+      })));
+      for (const event of op.events) {
+        if (event.after && assetStores.includes(event.store) && !event.asset) {
+          const asset = await t.get('syncAssets', event.id);
+          if (asset) event.asset = { remoteId: asset.remoteId, sha: asset.sha, size: asset.size, mime: asset.mime };
+          if (!event.asset && !event.before) {
+            const media = await t.get('blobs', event.id);
+            if (media) await t.put('syncMedia', { id: uploadMark(op.id, event.id), blob: media.blob });
+          }
+        }
+        const row = saved.get(event.id);
+        if (row) await t.put('syncRevisions', { id: rowKey(event.store, row.id) + '/' + (row.revision ?? 0), heads: [op.id] });
+      }
+      await t.add('syncLog', validateOperation(op));
+      await t.add('syncQueue', { id: op.id, tripId, sequence: ++sequence, files: fileIds(op) });
+      operations.push(op);
+    }
     await t.put('syncState', { id: 'sequence', value: sequence });
-    for (const event of op.events) {
-      if (!event.after || !assetStores.includes(event.store)) continue;
-      const asset = await t.get('syncAssets', event.id);
-      if (asset && !event.asset) event.asset = { remoteId: asset.remoteId, sha: asset.sha, size: asset.size, mime: asset.mime };
-      const media = event.asset || event.before ? null : await t.get('blobs', event.id);
-      if (media) await t.put('syncMedia', { id: uploadMark(op.id, event.id), blob: media.blob });
-    }
-    await t.add('syncLog', op);
-    await t.add('syncQueue', { id: op.id, tripId, sequence });
-    for (const row of savedRows) {
-      const event = op.events.find(event => event.id === row.id);
-      if (event) await t.put('syncRevisions', { id: rowKey(event.store, row.id) + '/' + (row.revision ?? 0), heads: [op.id] });
-    }
-    if (apply) await materialize(t, tripId, [...operations, op]);
+    if (apply) await materialize(t, tripId, operations);
   }
 
   async function stageTrip(t, binding, tripId) {
@@ -287,8 +296,11 @@ export function createSyncStorage(transact, stores, changed) {
       await write(t => t.put('syncState', { id: 'driveMode', value: mode }));
       changed();
     },
-    update: value => write(async t => {
+    update: (value, expected) => write(async t => {
       const binding = await state(t);
+      if (expected && (binding?.account.id !== expected.account.id || binding.root !== expected.root)) {
+        throw new DOMException('Archivio Drive cambiato.', 'AbortError');
+      }
       if (binding) {
         const updated = { ...binding, ...value };
         await t.put('syncState', updated);
@@ -296,7 +308,7 @@ export function createSyncStorage(transact, stores, changed) {
       }
     }),
     async stats() {
-      return read(['syncState', 'syncQueue', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
+      return read(['syncState', 'syncQueue', 'syncLog', 'syncConflicts', 'syncAssets', 'syncLinks', 'trips', 'files', 'covers', 'blobs'], async t => {
         const binding = await state(t);
         const [queue, conflicts, assets, trips, imports, states, files, covers, blobKeys] = await Promise.all([
           t.all('syncQueue'), t.all('syncConflicts'), t.all('syncAssets'), t.all('trips'), t.get('syncState', 'imports'), t.all('syncState'),
@@ -304,6 +316,14 @@ export function createSyncStorage(transact, stores, changed) {
         ]);
         const confirmed = new Set(assets.map(asset => asset.id));
         const localFiles = new Set(blobKeys);
+        const assignments = Object.fromEntries(states.filter(row => row.id.startsWith('drive-trip/')).map(row => [row.id.slice(11), row.value]));
+        const guestAccounts = new Map(states.filter(row => row.id.startsWith('guest/')).map(row => [row.value.trip, row.value.accountId]));
+        const pending = new Set();
+        const failed = new Set();
+        for (const entry of queue) {
+          for (const id of entry.files ?? fileIds(await t.get('syncLog', entry.id))) pending.add(id);
+          for (const { id } of entry.failures ?? []) if (id) failed.add(id);
+        }
         const fileStates = Object.create(null);
         const inTrip = new Map(trips.map(trip => [trip.id, { trip, local: 0, confirmed: 0, pending: 0, missing: 0 }]));
         const missing = [];
@@ -311,13 +331,14 @@ export function createSyncStorage(transact, stores, changed) {
           const doc = inTrip.get(row.tripId);
           if (!doc) continue;
           const local = localFiles.has(row.id);
-          fileStates[row.id] = { local, confirmed: confirmed.has(row.id) };
+          fileStates[row.id] = { local, confirmed: confirmed.has(row.id), pending: pending.has(row.id), failed: failed.has(row.id),
+            account: guestAccounts.get(row.tripId) ?? assignments[row.tripId], guest: guestAccounts.has(row.tripId) };
           if (local) doc.local++;
           if (confirmed.has(row.id)) {
             doc.confirmed++;
             if (!local) { missing.push(row.id); doc.missing++; }
           }
-          else if (local && !imports?.value.includes(row.tripId)) doc.pending++;
+          else if (pending.has(row.id)) doc.pending++;
         }
         for (const cover of covers) if (confirmed.has(cover.id) && !localFiles.has(cover.id)) {
           missing.push(cover.id);
@@ -329,11 +350,14 @@ export function createSyncStorage(transact, stores, changed) {
           const link = binding && await t.get('syncLinks', binding.account.id + '/' + binding.root + '/' + doc.trip.id);
           if (link?.confirmed) doc.folder = link.remoteId;
         }
-        const assignments = Object.fromEntries(states.filter(row => row.id.startsWith('drive-trip/')).map(row => [row.id.slice(11), row.value]));
+        const selected = states.find(row => row.id === 'directAccount')?.value?.id;
+        const lastUploadFailure = queue.filter(row => row.failedAt && selected &&
+          (guestAccounts.get(row.tripId) ?? assignments[row.tripId]) === selected)
+          .sort((a, b) => b.failedAt - a.failedAt)[0]?.failures?.at(-1)?.diagnostic;
         const waiting = states.filter(row => row.id.startsWith('waiting/') && assignments[row.id.slice(8)] === binding?.account.id)
           .reduce((sum, row) => sum + row.value, 0);
         const missingIds = new Set(missing);
-        return { binding, queue, conflicts, missing, trips, documents, assignments, fileStates,
+        return { binding, queue, conflicts, missing, trips, documents, assignments, fileStates, lastUploadFailure,
           uncached: assets.filter(asset => !asset.localOnly && missingIds.has(asset.id)), imports: imports?.value ?? [], waiting };
       });
     },
@@ -364,14 +388,31 @@ export function createSyncStorage(transact, stores, changed) {
     trip: id => read(['trips'], t => t.get('trips', id)),
     lastTripName: id => read(['syncLog'], async t => projectTrip(await history(t, id)).states.get(rowKey('trips', id))?.original?.name),
     operation: id => read(['syncLog'], t => t.get('syncLog', id)),
-    queued: trip => read(['syncQueue', 'syncState'], async t => {
+    queued: (trip, expectedAccount) => read(['syncQueue', 'syncState'], async t => {
       if (trip) return (await t.by('syncQueue', 'tripId', trip)).sort((a, b) => a.sequence - b.sequence);
       const account = (await state(t))?.account.id;
       const rows = [];
-      if (account) for (const row of await t.all('syncQueue')) if (await ownerOf(t, row.tripId) === account) rows.push(row);
+      if (account && (!expectedAccount || account === expectedAccount)) {
+        for (const row of await t.all('syncQueue')) if (await ownerOf(t, row.tripId) === account) rows.push(row);
+      }
       return rows.sort((a, b) => a.sequence - b.sequence);
     }),
+    saveFailure: (id, failures, retryAfter) => transact(['syncQueue'], 'readwrite', async t => {
+      const entry = await t.get('syncQueue', id);
+      if (!entry) return;
+      const attempts = (entry.attempts ?? 0) + 1;
+      const delay = Math.min(300_000, 2_000 * 2 ** Math.min(attempts - 1, 8));
+      const now = Date.now();
+      await t.put('syncQueue', { ...entry, attempts, failures, failedAt: now,
+        notBefore: now + (retryAfter || 0), retryAt: now + Math.max(delay, retryAfter || 0) });
+    }),
     link: id => read(['syncLinks'], t => t.get('syncLinks', id)),
+    reserveLink: (id, remoteId) => transact(['syncLinks'], 'readwrite', async t => {
+      const saved = await t.get('syncLinks', id);
+      if (saved) return saved.remoteId;
+      await t.add('syncLinks', { id, remoteId, confirmed: false });
+      return remoteId;
+    }),
     saveLink: (id, remoteId, confirmed = false) => write(t => t.put('syncLinks', { id, remoteId, confirmed })),
     saveUploadSession: (id, session) => transact(['syncLinks'], 'readwrite', t => session ?
       t.put('syncLinks', { id, session }) : t.remove('syncLinks', id)),
@@ -383,7 +424,7 @@ export function createSyncStorage(transact, stores, changed) {
       const local = new Set(await t.keys('blobs'));
       return (await t.all('syncAssets')).filter(asset => asset.tripId === tripId && !asset.localOnly && !local.has(asset.id));
     }),
-    async receive(op, queueAck = false, account) {
+    async receive(op, queueAck = false, account, sentTo) {
       validateOperation(op, { remote: true });
       const applied = await write(async t => {
         if (account) {
@@ -397,12 +438,23 @@ export function createSyncStorage(transact, stores, changed) {
         const old = await t.get('syncLog', op.id);
         if (old && !queueAck) return false;
         if (queueAck) {
-          requireValue(old, 'Operazione locale in attesa non trovata.');
+          requireValue(old && await t.get('syncQueue', op.id), 'Operazione locale in attesa non trovata.');
+          if (sentTo) {
+            const guest = (await guestState(t, op.tripId))?.value;
+            const owner = await ownerOf(t, op.tripId);
+            const target = guest ?? (owner && await savedAccount(t, owner));
+            const targetAccount = guest ? guest.accountId : target?.account.id;
+            requireValue(target?.root === sentTo.root && targetAccount === sentTo.account.id,
+              'L’operazione appartiene a un altro archivio Drive.');
+          }
           for (const event of op.events) {
             const key = uploadMark(op.id, event.id);
-            if (event.asset && await t.get('syncMedia', key) && await t.get('blobs', event.id)) {
+            if (event.asset && await t.has('syncMedia', key) && await t.has('blobs', event.id)) {
               const known = await t.get('syncAssets', event.id);
-              await t.put('syncAssets', { ...event.asset, ...known, id: event.id, tripId: op.tripId, store: event.store, localSha: event.asset.sha });
+              if (!known?.localSha || known.localSha === event.asset.sha) {
+                await t.put('syncAssets', { ...event.asset, id: event.id, tripId: op.tripId, store: event.store,
+                  localSha: event.asset.sha, localOnly: known?.sha === event.asset.sha && known.localOnly });
+              }
             }
             await t.remove('syncMedia', key);
           }

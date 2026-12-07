@@ -6,6 +6,8 @@ export function simulatedDrive({ scoped = false, overrideResume = false } = {}) 
   const sessions = new Map();
   const changes = [];
   const permissions = new Map();
+  const uploadFaults = new Map();
+  const chunks = [];
   let serial = 0;
   let losePath;
   let failDownload;
@@ -98,13 +100,23 @@ export function simulatedDrive({ scoped = false, overrideResume = false } = {}) 
       if (quota) return error(403, 'storageQuotaExceeded');
       if (url.searchParams.get('uploadType') === 'multipart') {
         const boundary = request.headers()['content-type'].split('boundary=')[1];
-        const [, metadata, media] = request.postData().split('--' + boundary);
-        const info = JSON.parse(metadata.slice(metadata.indexOf('\r\n\r\n') + 4, -2));
+        const body = request.postDataBuffer();
+        const metadataStart = body.indexOf('\r\n\r\n') + 4;
+        const mediaStart = body.indexOf('\r\n--' + boundary, metadataStart);
+        const dataStart = body.indexOf('\r\n\r\n', mediaStart) + 4;
+        const dataEnd = body.lastIndexOf('\r\n--' + boundary);
+        const info = JSON.parse(body.subarray(metadataStart, mediaStart));
+        const fault = uploadFaults.get(info.name);
+        if (fault && !fault.offset) return error(fault.status, fault.reason);
         if (files.has(info.id)) return error(409, 'alreadyExists');
         if (scoped && info.parents?.some(id => !canAccess(id, actor))) return error(404, 'notFound');
-        return send(save(info, Buffer.from(media.slice(media.indexOf('\r\n\r\n') + 4, -2)), actor));
+        const result = save(info, body.subarray(dataStart, dataEnd), actor);
+        if (losePath === info.appProperties.kind) { losePath = undefined; return route.abort('failed'); }
+        return send(result);
       }
       const info = request.postDataJSON();
+      const fault = uploadFaults.get(info.name);
+      if (fault && !fault.offset) return error(fault.status, fault.reason);
       if (files.has(info.id)) return error(409, 'alreadyExists');
       if (scoped && info.parents?.some(id => !canAccess(id, actor))) return error(404, 'notFound');
       const id = nextId();
@@ -120,6 +132,12 @@ export function simulatedDrive({ scoped = false, overrideResume = false } = {}) 
       const ready = () => route.fulfill({ status: overrideResume ? 200 : 308, headers: { ...headers,
         ...(overrideResume && { 'X-HTTP-Status-Code-Override': '308' }), ...(session.size ? { range: 'bytes=0-' + (session.size - 1) } : {}) } });
       if (range.includes('*')) return files.has(session.info.id) ? send(meta(files.get(session.info.id))) : ready();
+      const fault = uploadFaults.get(session.info.name);
+      if (fault && session.size >= fault.offset) {
+        if (fault.delay) await new Promise(resolve => setTimeout(resolve, fault.delay));
+        if (fault.status) return error(fault.status, fault.reason);
+      }
+      chunks.push({ name: session.info.name, offset: session.size });
       assert.equal(Number(/bytes (\d+)/.exec(range)[1]), session.size);
       const bytes = request.postDataBuffer();
       session.size += bytes.length;
@@ -178,6 +196,8 @@ export function simulatedDrive({ scoped = false, overrideResume = false } = {}) 
       }));
     },
     files: () => [...files.values()].map(meta),
+    chunks: () => chunks,
+    failUpload(name, fault) { if (fault) uploadFaults.set(name, { offset: 0, ...fault }); else uploadFaults.delete(name); },
     loseResponse(kind) { losePath = kind; },
     interruptDownload(kind) { failDownload = kind; },
     corruptDownload(kind) { corruptDownload = kind; },

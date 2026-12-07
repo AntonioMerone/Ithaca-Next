@@ -7,7 +7,7 @@ import { prepareFiles } from '../files.js';
 import { legTitle, legLabel } from '../projections.js';
 import { infoUrl } from './trips.js';
 import { removeItem } from './notes.js';
-import { fileRow, uploadDialog } from './documents.js';
+import { fileRow, uploadDialog, watchFileRows } from './documents.js';
 import { el, icon, action, nav, title, sectionTitle, muted, input, area, select, field, check, group, submit, list,
   toolbar, join, countLabel, humanSize, menu, menuButton, menuLink, form, confirmAction, dialog } from '../ui.js';
 
@@ -270,7 +270,7 @@ export function itemDetail(ctx, item) {
       state.due ? 'Residuo ' + formatMoney(state.due, item.cost.currency) : null))),
   item.notes && el('section', { class: 'panel section-panel' }, sectionTitle('Note'), el('p', { class: 'prose' }, item.notes)),
   el('section', { class: 'panel section-panel' }, sectionTitle('Allegati', action('Aggiungi allegati', () => uploadDialog(ctx, item.id), { icon: 'plus', class: 'plain' })),
-    linked.length ? list(linked.map(file => fileRow(ctx, file, { controls: true }))) : muted('Nessun allegato.')),
+    linked.length ? watchFileRows(ctx, list(linked.map(file => fileRow(ctx, file, { controls: true })))) : muted('Nessun allegato.')),
   item.legacy && el('details', { class: 'panel section-panel disclosure' }, el('summary', {}, 'Dati originali di Ithaca'), el('pre', { class: 'legacy-data' }, JSON.stringify(item.legacy, null, 2))),
   toolbar(...Object.entries(detailFields).filter(([key]) => key === 'cost' ? !item.cost : key === 'notes' ? !item.notes : key === 'place' ? !item.place :
     key === 'link' ? !item.link : key === 'check' ? item.check === null : key === 'dates' ? !item.startDate && !item.endDate : false)
