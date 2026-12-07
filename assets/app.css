@@ -53,10 +53,10 @@ time, .muted, small { color: var(--muted); }
 .header-inner > :first-child { justify-self: start; max-width: 100%; }
 .header-brand { display: none; }
 .header-actions { display: flex; align-items: center; justify-content: flex-end; gap: .35rem; }
-.header-actions .drive-reconnect { white-space: nowrap; }
+.header-actions :is(.drive-reconnect, .trip-share) { white-space: nowrap; }
 @media (max-width: 860px) {
-  .header-actions .drive-reconnect { padding-inline: 0; }
-  .drive-reconnect-label { display: none; }
+  .header-actions :is(.drive-reconnect, .trip-share) { padding-inline: 0; }
+  :is(.drive-reconnect-label, .trip-share-label) { display: none; }
 }
 .brand { display: inline-flex; align-items: center; gap: .62rem; min-height: 44px; color: var(--teal); }
 .brand-mark { display: flex; align-items: center; justify-content: center; width: 36px; aspect-ratio: 1; background: var(--teal); color: var(--white); border-radius: 12px; }

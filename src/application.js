@@ -13,7 +13,7 @@ import { settings, suggestions, backups } from './views/settings.js';
 import { setupPwa } from './pwa.js';
 import { createSyncEngine } from './sync/engine.js';
 import { driveSettings, driveIndicator, driveReconnect } from './views/drive.js';
-import { invitationView } from './views/invites.js';
+import { invitationView, shareTrip } from './views/invites.js';
 
 const main = document.querySelector('#main');
 const header = document.querySelector('#header');
@@ -247,8 +247,10 @@ function render(focus = true) {
   const back = action(el('span', { class: 'back-label' }, label), () => overviewPage ? ctx.go('/') : ctx.back(fallback),
     { class: 'plain back', icon: 'arrow', ariaLabel: 'Indietro a ' + label });
   const reconnect = route.path !== '/settings/drive' && driveReconnect(ctx);
+  const share = overviewPage && action(el('span', { class: 'trip-share-label' }, 'Condividi viaggio'),
+    () => ctx.run(() => shareTrip(ctx, trip)), { class: 'secondary trip-share', icon: 'share', ariaLabel: 'Condividi viaggio', title: 'Condividi viaggio' });
   const right = trip ? [iconNav('search', 'Cerca nel viaggio', tripPath(trip.id, 'search')),
-    overviewPage && driveIndicator(ctx, trip.id), reconnect, overviewPage && tripMenu(ctx, trip, true)]
+    overviewPage && driveIndicator(ctx, trip.id), reconnect, share, overviewPage && tripMenu(ctx, trip, true)]
     : homePage ? [driveIndicator(ctx), reconnect, iconNav('settings', 'Impostazioni', '/settings')] : [reconnect];
   header.replaceChildren(el('div', { class: 'header-inner' }, homePage ? brand : back,
     !homePage && el('div', { class: 'header-brand' }, brand), el('div', { class: 'header-actions' }, right)));

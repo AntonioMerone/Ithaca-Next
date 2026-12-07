@@ -64,7 +64,30 @@ export function invitationView(ctx) {
   return ['Invito a un viaggio', el('div', { class: 'stack narrow' }, heading, el('div', { class: 'panel section-panel' }, accept))];
 }
 
-export function shareTrip(ctx, trip) {
+export async function shareTrip(ctx, trip) {
+  const status = await ctx.sync.refresh();
+  if (!ctx.active()) return;
+  const driveSettings = '/settings/drive';
+  const openDrive = message => { ctx.go(driveSettings); ctx.toast(message); };
+  if (!status.online) { ctx.toast('Torna online per condividere il viaggio.'); return; }
+  if (!status.authorized) {
+    openDrive(status.reconnectRequired ? 'Ricollega Google Drive per condividere il viaggio.' : 'Collega Google Drive per condividere il viaggio.');
+    return;
+  }
+  const guest = ctx.sync.guest(trip.id);
+  if (guest) {
+    ctx.toast('Solo il proprietario Drive può gestire il link del viaggio.');
+    return;
+  }
+  if (!ctx.sync.canShare(trip.id)) {
+    const owner = status.assignments[trip.id];
+    const message = owner && owner !== status.selectedAccount?.id ? 'Seleziona l’account Google associato al viaggio.'
+      : status.imports.includes(trip.id) ? 'Includi il viaggio importato nell’archivio ITHACA per condividerlo.'
+      : !status.binding?.enabled ? 'Verifica l’accesso all’archivio ITHACA per condividere il viaggio.'
+      : 'Il viaggio deve essere associato all’archivio ITHACA prima di poterlo condividere.';
+    openDrive(message);
+    return;
+  }
   const content = el('div', { class: 'stack' }, muted('Verifica del link…'));
   const box = dialog('Condividi viaggio', content);
   let current;
@@ -72,6 +95,14 @@ export function shareTrip(ctx, trip) {
   async function manage(method) {
     try { current = await ctx.sync.invitation(trip.id, method); render(current); }
     catch (error) {
+      if (error.status === 401) {
+        ctx.sync.report(error);
+        if (box.open) content.replaceChildren(action('Ricollega Google Drive', () => {
+          box.close();
+          openDrive('Ricollega Google Drive per condividere il viaggio.');
+        }, { class: 'primary' }));
+        return;
+      }
       if (current) render(current, error.message);
       else if (box.open) content.replaceChildren(el('p', { class: 'form-error', role: 'alert' }, error.message),
         action('Riprova', () => manage(method)));
@@ -82,12 +113,12 @@ export function shareTrip(ctx, trip) {
     const url = invite && invitationURL(location.href, invite);
     const link = url && input('link', url, { readonly: true });
     content.replaceChildren(...[error && el('p', { class: 'form-error', role: 'alert' }, error),
-      muted(invite?.active ? 'Chi possiede il link e accede con Google può modificare questo viaggio.' :
+      muted(invite?.active ? 'Chi riceve il link e accede con Google ottiene il permesso Editor per questo viaggio. Può modificare note, itinerario, spese e documenti e inoltrare il link.' :
         'Per un invito nominativo, assegna il permesso Editor sulla cartella in Google Drive e invia il link Ithaca.'),
       link && field('Link di invito', link),
       url && toolbar(action('Copia link', async () => {
         try { await navigator.clipboard.writeText(url); ctx.toast('Link copiato.'); }
-        catch { link.focus(); link.select(); }
+        catch { link.focus(); link.select(); ctx.toast('Link selezionato. Copialo dal dispositivo.'); }
       }), navigator.share && action('Condividi link', async () => {
         try { await navigator.share({ title: trip.name, url }); }
         catch (error) { if (error.name !== 'AbortError') ctx.toast('Condivisione non riuscita. Puoi copiare il link.'); }

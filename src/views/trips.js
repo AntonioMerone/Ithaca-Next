@@ -5,7 +5,6 @@ import { logistics, legTitle, legLabel } from '../projections.js';
 import { expenseTotals, formatMoney } from '../money.js';
 import { defaultCurrency } from '../preferences.js';
 import { compressCover } from '../files.js';
-import { shareTrip } from './invites.js';
 import { el, icon, action, nav, title, sectionTitle, muted, input, field, group, submit, line, list,
   toolbar, join, countLabel, menu, menuButton, menuLink, form, confirmAction } from '../ui.js';
 
@@ -298,8 +297,7 @@ export function summary(ctx, notes) {
   }));
   return ['Riepilogo', el('div', { class: 'stack summary' },
     tripHero(ctx, trip),
-    (ctx.sync.canShare(trip.id) || offline) && toolbar(
-      ctx.sync.canShare(trip.id) && action('Condividi viaggio', () => shareTrip(ctx, trip), { icon: 'share' }), offline),
+    offline && toolbar(offline),
     ctx.sync.guest(trip.id) && muted(ctx.sync.current.guestErrors[trip.id] ??
       (ctx.sync.guest(trip.id).legacy ? 'Chiedi al proprietario il nuovo link Google Drive per sincronizzare il viaggio.' : 'Viaggio condiviso')),
     nav([dateCard('Partenza', trip.startDate), dateCard('Ritorno', trip.endDate),
